@@ -13,7 +13,7 @@ import {
 
 // Modularized Custom Hooks & Components
 import { useWebRTC } from "../hooks/useWebRTC";
-import { useCodeExecution, DEFAULT_CODE_BY_LANG, LANG_OPTIONS } from "../hooks/useCodeExecution";
+import { useCodeExecution, LANG_OPTIONS } from "../hooks/useCodeExecution";
 import { useRoomSocket } from "../hooks/useRoomSocket";
 import LiveVideoPanel from "../components/live/LiveVideoPanel";
 import QuestionWorkspace from "../components/live/QuestionWorkspace";
@@ -93,18 +93,23 @@ function LiveInterviewRoom({ user }) {
     remoteVideoRef,
     pcRef,
     streamRef,
+    iceConfigRef,
     toggleCamera,
     toggleMic,
     cleanupMedia,
-  } = useWebRTC();
+  } = useWebRTC(room?._id);
+
+  const liveSocketRef = useRef(null);
+  const currentRoomId = room?._id;
+  const currentUserName = user?.name;
 
   // Call Ended Trigger
   const triggerCallEnded = useCallback(
     ({ leftByName, leftByRole, reason, isLocal } = {}) => {
-      if (isLocal && socketRef?.current && room?._id) {
-        socketRef.current.emit("workspace:peer-left", {
-          liveId: room._id,
-          leftByName: leftByName || user?.name || (participantRole === "trainer" ? "Faculty Trainer" : "Candidate Student"),
+      if (isLocal && liveSocketRef.current && currentRoomId) {
+        liveSocketRef.current.emit("workspace:peer-left", {
+          liveId: currentRoomId,
+          leftByName: leftByName || currentUserName || (participantRole === "trainer" ? "Faculty Trainer" : "Candidate Student"),
           leftByRole: leftByRole || participantRole,
           reason: reason || "left",
         });
@@ -120,7 +125,7 @@ function LiveInterviewRoom({ user }) {
         countdown: 3,
       });
     },
-    [cleanupMedia, participantRole, room?._id, user?.name]
+    [cleanupMedia, participantRole, currentRoomId, currentUserName]
   );
 
   // 2. Code Execution Hook
@@ -141,8 +146,8 @@ function LiveInterviewRoom({ user }) {
     setLanguage,
   } = useCodeExecution({
     onCodeBroadcast: (newCode, newLang) => {
-      if (socketRef?.current && room?._id) {
-        socketRef.current.emit("workspace:code-update", {
+      if (liveSocketRef.current && room?._id) {
+        liveSocketRef.current.emit("workspace:code-update", {
           liveId: room._id,
           code: newCode,
           language: newLang,
@@ -156,7 +161,6 @@ function LiveInterviewRoom({ user }) {
     socketRef,
     peerInfo,
     isPeerInRoom,
-    participants,
     pushQuestion,
     switchActiveQuestion,
     updateAnswer,
@@ -166,6 +170,7 @@ function LiveInterviewRoom({ user }) {
     userName: user?.name,
     pcRef,
     streamRef,
+    iceConfigRef,
     onRemoteStream: setRemoteStream,
     onPeerConnected: setPeerConnected,
     onQuestionPushed: ({ questions: updatedQuestions, activeQuestionIndex: newIdx }) => {
@@ -214,12 +219,15 @@ function LiveInterviewRoom({ user }) {
     onCallEnded: triggerCallEnded,
   });
 
+  useEffect(() => {
+    liveSocketRef.current = socketRef.current;
+  });
+
   // Effective peer presence: true if socket presence confirms peer is in room, or WebRTC connected
   const isPeerConnected = Boolean(
     isPeerInRoom ||
     peerConnected ||
-    remoteStream ||
-    pcRef?.current?.connectionState === "connected"
+    remoteStream
   );
 
   // Countdown timer for automatic redirect to dashboard

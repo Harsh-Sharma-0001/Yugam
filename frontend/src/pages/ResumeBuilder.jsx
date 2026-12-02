@@ -1,6 +1,6 @@
-import React, { useState, useRef } from 'react';
+import { useState, useRef, createElement } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import {
   FiUser,
   FiFileText,
@@ -13,8 +13,6 @@ import {
   FiEye,
   FiCheck,
   FiZap,
-  FiShield,
-  FiLayers,
 } from 'react-icons/fi';
 import ResumeForm from '../components/resume/ResumeForm';
 import initialData from '../components/resume/initialData';
@@ -408,7 +406,7 @@ function ResumeBuilder({ user, setUser }) {
               <div className="flex items-start justify-between gap-4 relative z-10">
                 <div className="flex items-center gap-3.5">
                   <div className="w-11 h-11 rounded-xl bg-white/10 flex items-center justify-center text-white border border-white/10 shadow-inner">
-                    {React.createElement(activeStep.icon, { className: 'w-5 h-5 text-emerald-400' })}
+                    {createElement(activeStep.icon, { className: 'w-5 h-5 text-emerald-400' })}
                   </div>
                   <div>
                     <div className="flex items-center gap-2">

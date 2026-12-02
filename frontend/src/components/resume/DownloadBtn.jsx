@@ -1,9 +1,9 @@
-import React, { useState } from 'react'
+import { useState } from 'react'
 import { FiDownload } from 'react-icons/fi'
 import { useReactToPrint } from "react-to-print";
-import { useCoins, refundCoins } from '../../apis/user.api';
+import { useCoins as spendCoinsApi, refundCoins } from '../../apis/user.api';
 
-function DownloadBtn({ docRef, user, setUser, className, children }) {
+function DownloadBtn({ docRef, setUser, className, children }) {
     const [isDownloading, setIsDownloading] = useState(false);
 
     const handlePdf = useReactToPrint({
@@ -15,16 +15,14 @@ function DownloadBtn({ docRef, user, setUser, className, children }) {
         if (isDownloading) return;
 
         const idempotencyKey = `pdf_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-        let coinsDeducted = false;
 
         try {
             setIsDownloading(true);
-            const coinResponse = await useCoins({
+            const coinResponse = await spendCoinsApi({
                 coins: 10,
                 action: "download-pdf",
                 idempotencyKey,
             });
-            coinsDeducted = true;
 
             try {
                 await handlePdf();

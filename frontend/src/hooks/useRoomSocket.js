@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { io } from "socket.io-client";
 import { leaveLiveRoomApi } from "../apis/interview.api";
 import { getIceServers } from "./useWebRTC";
+import { cleanupPeerConnection } from "./webrtcLifecycle";
 
 export function useRoomSocket({
   roomId,
@@ -9,6 +10,7 @@ export function useRoomSocket({
   userName,
   pcRef,
   streamRef,
+  iceConfigRef,
   onRemoteStream,
   onPeerConnected,
   onQuestionPushed,
@@ -34,10 +36,10 @@ export function useRoomSocket({
     });
     socketRef.current = socket;
 
-    // Initialize RTCPeerConnection with configurable STUN/TURN servers (P2-03)
+    // Initialize RTCPeerConnection with dynamic ephemeral STUN/TURN servers
     let pc = pcRef?.current;
     if (!pc) {
-      pc = new RTCPeerConnection(getIceServers());
+      pc = new RTCPeerConnection(iceConfigRef?.current || getIceServers());
       if (pcRef) {
         pcRef.current = pc;
       }
@@ -48,7 +50,9 @@ export function useRoomSocket({
       streamRef.current.getTracks().forEach((track) => {
         try {
           pc.addTrack(track, streamRef.current);
-        } catch (_) {}
+        } catch {
+          // ignore duplicate track errors
+        }
       });
     }
 
@@ -252,6 +256,12 @@ export function useRoomSocket({
     return () => {
       if (socketRef.current) {
         socketRef.current.disconnect();
+      }
+      if (pc) {
+        cleanupPeerConnection(pc);
+        if (pcRef?.current === pc) {
+          pcRef.current = null;
+        }
       }
     };
   }, [roomId, participantRole, userName]);

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   FiBookOpen,
@@ -7,7 +7,6 @@ import {
   FiChevronUp,
   FiClock,
   FiExternalLink,
-  FiPlayCircle,
   FiYoutube,
 } from 'react-icons/fi';
 

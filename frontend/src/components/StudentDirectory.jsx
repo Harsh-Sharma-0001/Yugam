@@ -1,21 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   FiSearch,
-  FiFilter,
   FiDownload,
   FiCalendar,
   FiChevronDown,
   FiChevronUp,
   FiCheckCircle,
   FiClock,
-  FiAlertCircle,
   FiUser,
   FiAward,
   FiBook,
   FiExternalLink,
-  FiPlay,
-  FiFileText,
   FiRefreshCw,
   FiCode,
   FiLayers,
@@ -50,7 +46,7 @@ function StudentDirectory({ onScheduleStudent }) {
   const [expandedRows, setExpandedRows] = useState({});
   const [exportingFormat, setExportingFormat] = useState(null);
 
-  const fetchDirectory = async () => {
+  const fetchDirectory = useCallback(async () => {
     setLoading(true);
     try {
       const queryParams = {
@@ -94,11 +90,19 @@ function StudentDirectory({ onScheduleStudent }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [page, limit, search, sectionFilter, scoreFilter, cgpaFilter, sortBy, sortOrder, topN]);
 
   useEffect(() => {
-    fetchDirectory();
-  }, [page, sectionFilter, scoreFilter, cgpaFilter, sortBy, sortOrder, topN]);
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        fetchDirectory();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [page, sectionFilter, scoreFilter, cgpaFilter, sortBy, sortOrder, topN, fetchDirectory]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();

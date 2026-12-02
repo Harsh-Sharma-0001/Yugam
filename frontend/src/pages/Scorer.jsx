@@ -1,18 +1,14 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import {
   FiAlertCircle,
   FiArrowLeft,
   FiArrowRight,
-  FiBookOpen,
   FiCheck,
   FiCheckCircle,
   FiCopy,
-  FiCpu,
-  FiExternalLink,
   FiFileText,
-  FiLayers,
   FiRefreshCw,
   FiShield,
   FiTarget,
@@ -142,7 +138,7 @@ const getScoreTier = (score) => {
 // COMPONENT
 // --------------------------------------------------
 
-function Scorer({ user, setUser }) {
+function Scorer({ setUser }) {
   const navigate = useNavigate();
   const dispatch = useDispatch();
 
@@ -158,7 +154,6 @@ function Scorer({ user, setUser }) {
   const [targetRole, setTargetRole] = useState('');
   const [roles, setRoles] = useState([]);
   const [rolesLoading, setRolesLoading] = useState(true);
-  const [roleError, setRoleError] = useState('');
 
   // Report filter states
   const [activeSkillFilter, setActiveSkillFilter] = useState('all'); // 'all' | 'required' | 'preferred' | 'matched'
@@ -172,18 +167,17 @@ function Scorer({ user, setUser }) {
     const loadRoles = async () => {
       try {
         setRolesLoading(true);
-        setRoleError('');
         const data = await getResumeRoles();
         if (isMounted) {
           setRoles(Array.isArray(data) ? data : []);
-          if (Array.isArray(data) && data.length > 0 && !targetRole) {
-            setTargetRole(data[0].id);
+          if (Array.isArray(data) && data.length > 0) {
+            setTargetRole((prev) => prev || data[0].id);
           }
         }
       } catch (err) {
         console.error('Load Resume Roles Error:', err);
         if (isMounted) {
-          setRoleError('Unable to load available roles. Please refresh the page.');
+          setError('Unable to load available roles. Please refresh the page.');
         }
       } finally {
         if (isMounted) {

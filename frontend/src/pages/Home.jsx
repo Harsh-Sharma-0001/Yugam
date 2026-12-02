@@ -1,4 +1,3 @@
-import React from 'react';
 import { motion } from "motion/react";
 import { useNavigate } from "react-router-dom";
 import { GiArtificialHive } from "react-icons/gi";
@@ -6,7 +5,7 @@ import { FaArrowRight } from "react-icons/fa6";
 import dashboard from "../assets/image.png";
 import { FiMic, FiFileText, FiBarChart2, FiMap } from "react-icons/fi";
 
-function Home({ setUser }) {
+function Home() {
     const navigate = useNavigate();
     return (
         <div className='bg-white text-[#0A0A0A] font-sans min-h-screen overflow-x-hidden'>

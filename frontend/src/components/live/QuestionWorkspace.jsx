@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect } from "react";
 import {
   FiFileText,
   FiPlus,
@@ -109,7 +109,9 @@ export default function QuestionWorkspace({
       if (trainerSpeechRecognitionRef.current) {
         try {
           trainerSpeechRecognitionRef.current.stop();
-        } catch (_) {}
+        } catch {
+          // ignore speech recognition stop error
+        }
       }
       setIsTrainerDictating(false);
     } else {
@@ -159,7 +161,9 @@ export default function QuestionWorkspace({
       if (trainerSpeechRecognitionRef.current) {
         try {
           trainerSpeechRecognitionRef.current.stop();
-        } catch (_) {}
+        } catch {
+          // ignore speech recognition stop error
+        }
       }
     };
   }, []);

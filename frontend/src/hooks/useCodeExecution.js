@@ -42,19 +42,6 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
 
   const codePollingRef = useRef(null);
 
-  // Sync initial props if they arrive late from REST API
-  useEffect(() => {
-    if (initialCode) {
-      setCode(initialCode);
-    }
-  }, [initialCode]);
-
-  useEffect(() => {
-    if (initialLanguage && LANG_OPTIONS.includes(initialLanguage)) {
-      setLanguage(initialLanguage);
-    }
-  }, [initialLanguage]);
-
   // Cleanup polling interval on unmount
   useEffect(() => {
     return () => {

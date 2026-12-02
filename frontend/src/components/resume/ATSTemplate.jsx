@@ -1,5 +1,3 @@
-import React from 'react'
-
 function ATSTemplate({ data, accentColor = "#111318" }) {
     const {
         name,

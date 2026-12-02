@@ -1,21 +1,19 @@
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, useParams, Navigate } from 'react-router-dom'
 import { getInterview } from '../apis/interview.api'
 import Step2interview from '../components/interview/Step2interview'
 import { FiAlertCircle, FiArrowLeft } from 'react-icons/fi'
 
-function InterviewPage({ user, setUser }) {
-    if (user && user.role && user.role !== "student") {
-        return <Navigate to="/dashboard" replace />
-    }
-
+function InterviewPage({ user }) {
     const { id } = useParams()
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState(null)
     const [interview, setInterview] = useState(null)
     const navigate = useNavigate()
+    const isRestrictedRole = Boolean(user && user.role && user.role !== "student")
 
     useEffect(() => {
+        if (isRestrictedRole) return;
         let isMounted = true
 
         const fetchInterview = async () => {
@@ -69,7 +67,11 @@ function InterviewPage({ user, setUser }) {
         return () => {
             isMounted = false
         }
-    }, [id, navigate])
+    }, [id, navigate, isRestrictedRole])
+
+    if (isRestrictedRole) {
+        return <Navigate to="/dashboard" replace />
+    }
 
     if (loading) {
         return (
@@ -112,6 +114,7 @@ function InterviewPage({ user, setUser }) {
 
     return (
         <Step2interview
+            key={interview._id}
             interviewData={{
                 interviewId: interview._id,
                 role: interview.role || "Software Engineer",

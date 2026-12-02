@@ -1,4 +1,3 @@
-import React from "react";
 import { FiCheckCircle, FiChevronRight } from "react-icons/fi";
 
 export default function TrainerEvaluation({

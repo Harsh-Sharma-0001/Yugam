@@ -1,27 +1,22 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  FiAlertCircle,
   FiArrowLeft,
-  FiBookOpen,
   FiCheck,
-  FiChevronDown,
   FiClock,
   FiCode,
   FiCpu,
   FiDatabase,
-  FiFileText,
   FiLayers,
   FiRefreshCw,
-  FiSend,
   FiServer,
-  FiShield,
   FiTarget,
   FiTerminal,
   FiUploadCloud,
   FiX,
   FiZap,
 } from 'react-icons/fi';
-import { BsRocketTakeoff } from 'react-icons/bs';
 import { useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import api from '../utils/axios';
@@ -119,7 +114,7 @@ const CATEGORIZED_ROLE_TRACKS = [
   },
 ];
 
-export const ROADMAP_TRACKS = [
+const ROADMAP_TRACKS = [
   'MERN Stack Developer',
   'Full-Stack Software Engineer',
   'Java Backend Developer',
@@ -132,7 +127,7 @@ export const ROADMAP_TRACKS = [
   'ML Engineer',
 ];
 
-function Roadmap({ user, setUser }) {
+function Roadmap({ setUser }) {
   const navigate = useNavigate();
   const dispatch = useDispatch();
 
@@ -154,10 +149,6 @@ function Roadmap({ user, setUser }) {
 
   const { resume } = useSelector((state) => state.resume);
 
-  useEffect(() => {
-    getAllRoadmaps();
-  }, []);
-
   const getAllRoadmaps = async () => {
     setHistoryLoading(true);
     try {
@@ -169,6 +160,28 @@ function Roadmap({ user, setUser }) {
       setHistoryLoading(false);
     }
   };
+
+  useEffect(() => {
+    let mounted = true;
+    const loadHistory = async () => {
+      try {
+        const response = await api.get('/api/roadmap/all');
+        if (mounted) {
+          setHistory(response.data.data || []);
+        }
+      } catch (err) {
+        console.error('Failed to load roadmaps:', err);
+      } finally {
+        if (mounted) {
+          setHistoryLoading(false);
+        }
+      }
+    };
+    loadHistory();
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const getRoadmapById = async (id) => {
     try {

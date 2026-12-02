@@ -1,10 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   FiX,
   FiCalendar,
-  FiClock,
-  FiUser,
   FiVideo,
   FiCpu,
   FiCheckCircle,
@@ -13,23 +11,30 @@ import {
 } from 'react-icons/fi';
 import { scheduleInterview, getStudentsPerformanceDirectory } from '../apis/interview.api';
 
-function ScheduleInterviewModal({
-  isOpen,
+function getDefaultScheduleDateTime() {
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  tomorrow.setHours(10, 0, 0, 0);
+  return new Date(tomorrow.getTime() - tomorrow.getTimezoneOffset() * 60000)
+    .toISOString()
+    .slice(0, 16);
+}
+
+function ScheduleInterviewModalContent({
   onClose,
-  initialStudent,
-  preselectedStudent,
+  preselected,
   onScheduled,
 }) {
-  const preselected = initialStudent || preselectedStudent || null;
-
   const [mode, setMode] = useState('ai'); // 'ai' | 'live'
   const [targetType, setTargetType] = useState('individual'); // 'individual' | 'section'
 
   // Student Selection State
   const [studentsList, setStudentsList] = useState([]);
-  const [loadingStudents, setLoadingStudents] = useState(false);
-  const [selectedStudent, setSelectedStudent] = useState(null);
-  const [studentSearchInput, setStudentSearchInput] = useState('');
+  const [loadingStudents, setLoadingStudents] = useState(() => !preselected);
+  const [selectedStudent, setSelectedStudent] = useState(() => preselected || null);
+  const [studentSearchInput, setStudentSearchInput] = useState(
+    () => (preselected ? preselected.name || preselected.email || '' : '')
+  );
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
 
@@ -38,8 +43,8 @@ function ScheduleInterviewModal({
   // Interview Configuration State
   const [role, setRole] = useState('Software Engineer');
   const [interviewType, setInterviewType] = useState('technical');
-  const [experience, setExperience] = useState('Fresher / Campus');
-  const [scheduledAt, setScheduledAt] = useState('');
+  const [experience] = useState('Fresher / Campus');
+  const [scheduledAt, setScheduledAt] = useState(getDefaultScheduleDateTime);
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [instructions, setInstructions] = useState('');
 
@@ -47,53 +52,29 @@ function ScheduleInterviewModal({
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
 
-  // Initialize or reset form state on open / initialStudent change
-  useEffect(() => {
-    if (preselected) {
-      setTargetType('individual');
-      setSelectedStudent(preselected);
-      setStudentSearchInput(preselected.name || preselected.email || '');
-    } else {
-      setSelectedStudent(null);
-      setStudentSearchInput('');
-      setTargetType('individual');
-    }
-
-    setTargetSection('');
-
-    // Default to tomorrow 10:00 AM
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    tomorrow.setHours(10, 0, 0, 0);
-    const localIso = new Date(tomorrow.getTime() - tomorrow.getTimezoneOffset() * 60000)
-      .toISOString()
-      .slice(0, 16);
-    setScheduledAt(localIso);
-
-    setError(null);
-    setSuccessMsg(null);
-    setDropdownOpen(false);
-  }, [preselected, isOpen]);
-
   // Fetch institution's student list when modal opens without a preselected student
   useEffect(() => {
-    if (isOpen && !preselected) {
-      const loadStudents = async () => {
-        setLoadingStudents(true);
-        try {
-          const res = await getStudentsPerformanceDirectory({ limit: 200 });
-          if (res?.success && Array.isArray(res.students)) {
-            setStudentsList(res.students);
-          }
-        } catch (err) {
-          console.warn('Failed to load students directory for schedule selector:', err);
-        } finally {
+    if (preselected) return;
+    let active = true;
+    const loadStudents = async () => {
+      try {
+        const res = await getStudentsPerformanceDirectory({ limit: 200 });
+        if (active && res?.success && Array.isArray(res.students)) {
+          setStudentsList(res.students);
+        }
+      } catch (err) {
+        console.warn('Failed to load students directory for schedule selector:', err);
+      } finally {
+        if (active) {
           setLoadingStudents(false);
         }
-      };
-      loadStudents();
-    }
-  }, [isOpen, preselected]);
+      }
+    };
+    loadStudents();
+    return () => {
+      active = false;
+    };
+  }, [preselected]);
 
   // Handle outside click to close student dropdown popover
   useEffect(() => {
@@ -105,8 +86,6 @@ function ScheduleInterviewModal({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
-
-  if (!isOpen) return null;
 
   // Filter students by name, roll number, or email
   const filteredStudents = studentsList.filter((s) => {
@@ -563,6 +542,25 @@ function ScheduleInterviewModal({
         </motion.div>
       </div>
     </AnimatePresence>
+  );
+}
+
+function ScheduleInterviewModal({
+  isOpen,
+  onClose,
+  initialStudent,
+  preselectedStudent,
+  onScheduled,
+}) {
+  if (!isOpen) return null;
+  const preselected = initialStudent || preselectedStudent || null;
+  return (
+    <ScheduleInterviewModalContent
+      key={preselected?._id || 'new'}
+      onClose={onClose}
+      preselected={preselected}
+      onScheduled={onScheduled}
+    />
   );
 }
 

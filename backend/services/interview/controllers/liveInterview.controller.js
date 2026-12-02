@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import LiveInterview from "../models/liveInterview.model.js";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
 import redis from "../../../shared/redis/redis.js";
@@ -687,3 +688,137 @@ export const leaveLiveRoom = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
+
+/**
+ * Generates short-lived HMAC-SHA1 ephemeral TURN credentials (coturn use-auth-secret format)
+ * alongside default STUN servers.
+ */
+export function buildIceServers({ userId, ttlSeconds = 3600 } = {}) {
+  const iceServers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ];
+
+  const rawTurnUrls = process.env.TURN_URLS;
+  const turnSecret = process.env.TURN_STATIC_SECRET;
+
+  if (rawTurnUrls && turnSecret && userId) {
+    let parsedUrls = [];
+    try {
+      const maybeJson = String(rawTurnUrls).trim();
+      if (maybeJson.startsWith("[")) {
+        parsedUrls = JSON.parse(maybeJson);
+      } else {
+        parsedUrls = maybeJson
+          .split(",")
+          .map((u) => u.trim())
+          .filter(Boolean);
+      }
+    } catch {
+      parsedUrls = String(rawTurnUrls)
+        .split(",")
+        .map((u) => u.trim())
+        .filter(Boolean);
+    }
+
+    if (parsedUrls.length > 0) {
+      const expiryTimestamp = Math.floor(Date.now() / 1000) + ttlSeconds;
+      const username = `${expiryTimestamp}:${String(userId)}`;
+      const credential = crypto
+        .createHmac("sha1", turnSecret)
+        .update(username)
+        .digest("base64");
+
+      iceServers.push({
+        urls: parsedUrls.length === 1 ? parsedUrls[0] : parsedUrls,
+        username,
+        credential,
+      });
+    }
+  }
+
+  return iceServers;
+}
+
+/**
+ * GET /api/interview/live/:liveId/ice-servers
+ * Returns STUN servers and time-limited ephemeral TURN credentials to authorized
+ * participants (Student, Trainer, or Institution Admin) of the live interview room.
+ */
+export function createGetLiveIceServersHandler({
+  LiveInterviewModel = LiveInterview,
+  ScheduledInterviewModel = ScheduledInterview,
+} = {}) {
+  return async (req, res) => {
+    try {
+      const { liveId } = req.params;
+      const userId = req.headers["x-user-id"] || req.userId;
+      const userRole = req.headers["x-user-role"] || req.userRole || "student";
+      const userInstitutionId = req.headers["x-institution-id"] || req.institutionId || "DEFAULT_COLLEGE";
+
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          message: "Unauthorized: Missing user authentication.",
+        });
+      }
+
+      let liveInterview = await LiveInterviewModel.findById(liveId);
+      let scheduled = null;
+      if (!liveInterview) {
+        liveInterview = await LiveInterviewModel.findOne({ scheduledInterviewId: liveId });
+      }
+      if (!liveInterview) {
+        scheduled = await ScheduledInterviewModel.findById(liveId);
+      }
+
+      const targetSession = liveInterview || scheduled;
+      if (!targetSession) {
+        return res.status(404).json({
+          success: false,
+          message: "Live interview session not found.",
+        });
+      }
+
+      if (String(targetSession.institutionId || "DEFAULT_COLLEGE") !== String(userInstitutionId)) {
+        return res.status(403).json({
+          success: false,
+          message: "Forbidden: Cross-institution access denied.",
+        });
+      }
+
+      const isStudent = userRole === "student" && String(targetSession.studentId) === String(userId);
+      const isTrainer =
+        userRole === "trainer" &&
+        (String(targetSession.trainerId) === String(userId) ||
+          String(targetSession.institutionId || "DEFAULT_COLLEGE") === String(userInstitutionId));
+      const isAdmin =
+        userRole === "admin" &&
+        String(targetSession.institutionId || "DEFAULT_COLLEGE") === String(userInstitutionId);
+
+      if (!isStudent && !isTrainer && !isAdmin) {
+        return res.status(403).json({
+          success: false,
+          message: "Forbidden: You are not authorized to retrieve ICE credentials for this session.",
+        });
+      }
+
+      const ttlSeconds = 3600;
+      const iceServers = buildIceServers({ userId, ttlSeconds });
+
+      return res.status(200).json({
+        success: true,
+        iceServers,
+        ttlSeconds,
+      });
+    } catch (error) {
+      console.error("getLiveIceServers error:", error);
+      return res.status(500).json({
+        success: false,
+        message: process.env.NODE_ENV === "production" ? "Internal server error" : error.message,
+      });
+    }
+  };
+}
+
+export const getLiveIceServers = createGetLiveIceServersHandler();

@@ -1,32 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { getLiveIceServersApi } from "../apis/interview.api";
+import {
+  DEFAULT_STUN_SERVERS,
+  acquireLocalMediaSafely,
+  cleanupPeerConnection,
+  stopMediaStreamTracks,
+} from "./webrtcLifecycle";
 
 /**
- * Resolves STUN/TURN ICE servers configuration.
- * Reads VITE_ICE_SERVERS_JSON from environment if available (for restrictive college NAT/firewalls),
- * falling back to Google public STUN servers.
+ * Returns default STUN ICE configuration (short-lived TURN credentials are fetched
+ * dynamically from the authenticated backend endpoint per live session).
  */
-export const getIceServers = () => {
-  try {
-    const envIce = import.meta.env.VITE_ICE_SERVERS_JSON;
-    if (envIce) {
-      const parsed = typeof envIce === "string" ? JSON.parse(envIce) : envIce;
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return { iceServers: parsed };
-      }
-    }
-  } catch (err) {
-    console.warn("Failed to parse VITE_ICE_SERVERS_JSON, falling back to default STUN:", err);
-  }
+export const getIceServers = () => ({
+  iceServers: DEFAULT_STUN_SERVERS,
+});
 
-  return {
-    iceServers: [
-      { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun1.l.google.com:19302" },
-    ],
-  };
-};
-
-export function useWebRTC() {
+export function useWebRTC(roomId) {
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [isCameraOn, setIsCameraOn] = useState(true);
@@ -37,51 +26,78 @@ export function useWebRTC() {
   const remoteVideoRef = useRef(null);
   const pcRef = useRef(null);
   const streamRef = useRef(null);
+  const remoteStreamRef = useRef(null);
+  const iceConfigRef = useRef(getIceServers());
 
-  // Setup local media stream with camera + mic, falling back to audio-only if needed
+  // Fetch ephemeral server-signed TURN credentials for the live room
   useEffect(() => {
-    let localMediaStream = null;
+    if (!roomId) return;
+    let cancelled = false;
 
-    const setupMedia = async () => {
+    const loadIceServers = async () => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: true,
-        });
-        localMediaStream = stream;
-        streamRef.current = stream;
-        setLocalStream(stream);
-
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = stream;
+        const res = await getLiveIceServersApi(roomId);
+        if (cancelled) return;
+        if (res?.success && Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+          const nextConfig = { iceServers: res.iceServers };
+          iceConfigRef.current = nextConfig;
+          if (pcRef.current && typeof pcRef.current.setConfiguration === "function") {
+            try {
+              pcRef.current.setConfiguration(nextConfig);
+            } catch {
+              // Ignore if connection already closed
+            }
+          }
         }
       } catch (err) {
-        console.warn("Could not access camera/mic:", err.message);
-        // Fallback: try audio only
-        try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true });
-          localMediaStream = audioOnly;
-          streamRef.current = audioOnly;
-          setLocalStream(audioOnly);
-          setIsCameraOn(false);
-
-          if (localVideoRef.current) {
-            localVideoRef.current.srcObject = audioOnly;
-          }
-        } catch (audioErr) {
-          console.warn("Microphone access also failed:", audioErr.message);
-          setIsMicOn(false);
-          setIsCameraOn(false);
-        }
+        console.warn("Failed to load live ICE servers, using default STUN:", err?.message);
       }
     };
 
-    setupMedia();
+    loadIceServers();
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId]);
+
+  // Setup local media stream with cancellation guard against early unmount (Issue 08)
+  useEffect(() => {
+    let cancelled = false;
+    let acquiredStream = null;
+
+    acquireLocalMediaSafely({
+      mediaDevices: typeof navigator !== "undefined" ? navigator.mediaDevices : null,
+      isCancelled: () => cancelled,
+      onStreamReady: (stream, hasVideo) => {
+        acquiredStream = stream;
+        streamRef.current = stream;
+        setLocalStream(stream);
+        if (!hasVideo) {
+          setIsCameraOn(false);
+        }
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = stream;
+        }
+      },
+      onCameraUnavailable: (err) => {
+        console.warn("Could not access camera/mic:", err?.message);
+      },
+      onAllFailed: (audioErr) => {
+        console.warn("Microphone access also failed:", audioErr?.message);
+        setIsMicOn(false);
+        setIsCameraOn(false);
+      },
+    });
 
     return () => {
-      if (localMediaStream) {
-        localMediaStream.getTracks().forEach((track) => track.stop());
-      }
+      cancelled = true;
+      stopMediaStreamTracks(acquiredStream);
+      stopMediaStreamTracks(streamRef.current);
+      stopMediaStreamTracks(remoteStreamRef.current);
+      streamRef.current = null;
+      remoteStreamRef.current = null;
+      cleanupPeerConnection(pcRef.current);
+      pcRef.current = null;
     };
   }, []);
 
@@ -93,6 +109,7 @@ export function useWebRTC() {
   }, [localStream]);
 
   useEffect(() => {
+    remoteStreamRef.current = remoteStream;
     if (remoteVideoRef.current && remoteStream) {
       remoteVideoRef.current.srcObject = remoteStream;
     }
@@ -120,20 +137,23 @@ export function useWebRTC() {
     }
   }, []);
 
-  // Stop tracks and close peer connection
+  // Stop all local/remote tracks, detach handlers, and close peer connection
   const cleanupMedia = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try {
-          track.stop();
-        } catch (_) {}
-      });
+    stopMediaStreamTracks(streamRef.current);
+    stopMediaStreamTracks(remoteStreamRef.current);
+    streamRef.current = null;
+    remoteStreamRef.current = null;
+
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
     }
-    if (pcRef.current) {
-      try {
-        pcRef.current.close();
-      } catch (_) {}
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
     }
+
+    cleanupPeerConnection(pcRef.current);
+    pcRef.current = null;
+
     setLocalStream(null);
     setRemoteStream(null);
     setPeerConnected(false);
@@ -153,6 +173,7 @@ export function useWebRTC() {
     remoteVideoRef,
     pcRef,
     streamRef,
+    iceConfigRef,
     toggleCamera,
     toggleMic,
     cleanupMedia,

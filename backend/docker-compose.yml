@@ -2,14 +2,25 @@ services:
   redis:
     image: redis:7-alpine
     container_name: yugam-redis
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      [
+        "sh",
+        "-c",
+        "if [ -n \"$$REDIS_PASSWORD\" ]; then exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\"; else exec redis-server --appendonly yes; fi",
+      ]
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
     restart: unless-stopped
     expose:
       - "6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi | grep -q PONG",
+        ]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -25,7 +36,8 @@ services:
     environment:
       - PORT=8000
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - AUTH_SERVICE_URL=http://auth:8001
       - RESUME_SERVICE_URL=http://resume:8002
       - INTERVIEW_SERVICE_URL=http://interview:8003
@@ -34,13 +46,25 @@ services:
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
       auth:
-        condition: service_started
+        condition: service_healthy
+      resume:
+        condition: service_healthy
       interview:
-        condition: service_started
+        condition: service_healthy
+      roadmap:
+        condition: service_healthy
+      billing:
+        condition: service_healthy
 
   auth:
     build:
@@ -53,7 +77,8 @@ services:
     environment:
       - PORT=8001
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - MONGODB_URL=${MONGODB_URL_AUTH:?}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
@@ -62,6 +87,12 @@ services:
       - BOOTSTRAP_ADMIN_EMAILS=${BOOTSTRAP_ADMIN_EMAILS:-}
       - BOOTSTRAP_TRAINER_EMAILS=${BOOTSTRAP_TRAINER_EMAILS:-}
       - REQUIRE_MONGO_TRANSACTIONS=${REQUIRE_MONGO_TRANSACTIONS:-true}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
@@ -77,17 +108,24 @@ services:
     environment:
       - PORT=8002
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - MONGODB_URL=${MONGODB_URL_RESUME:?}
       - AUTH_SERVICE_URL=http://auth:8001
       - GROQ_API_KEY=${GROQ_API_KEY}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
       auth:
-        condition: service_started
+        condition: service_healthy
 
   interview:
     build:
@@ -100,12 +138,15 @@ services:
     environment:
       - PORT=8003
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - MONGODB_URL=${MONGODB_URL_INTERVIEW:?}
       - AUTH_SERVICE_URL=http://auth:8001
       - GROQ_API_KEY=${GROQ_API_KEY}
-      - CODEBOX_URL=${CODEBOX_URL:-http://host.docker.internal:3000}
+      - CODEBOX_URL=${CODEBOX_URL:-}
       - CODEBOX_AUTH_TOKEN=${CODEBOX_AUTH_TOKEN:-}
+      - TURN_URLS=${TURN_URLS:-}
+      - TURN_STATIC_SECRET=${TURN_STATIC_SECRET:-}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
       - EMAIL_NOTIFICATIONS_ENABLED=${EMAIL_NOTIFICATIONS_ENABLED:-true}
@@ -114,11 +155,17 @@ services:
       - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-Yugam}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
       - EMAIL_TIMEZONE=${EMAIL_TIMEZONE:-Asia/Kolkata}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8003/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
       auth:
-        condition: service_started
+        condition: service_healthy
 
   roadmap:
     build:
@@ -131,7 +178,8 @@ services:
     environment:
       - PORT=8004
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - MONGODB_URL=${MONGODB_URL_ROADMAP:?}
       - AUTH_SERVICE_URL=http://auth:8001
       - RESUME_SERVICE_URL=http://resume:8002
@@ -139,11 +187,17 @@ services:
       - YOUTUBE_API_KEY=${YOUTUBE_API_KEY}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8004/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
       auth:
-        condition: service_started
+        condition: service_healthy
 
   billing:
     build:
@@ -156,7 +210,8 @@ services:
     environment:
       - PORT=8005
       - NODE_ENV=production
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-}@redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - MONGODB_URL=${MONGODB_URL_BILLING:?}
       - AUTH_SERVICE_URL=http://auth:8001
       - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID}
@@ -164,11 +219,17 @@ services:
       - RAZORPAY_WEBHOOK_SECRET=${RAZORPAY_WEBHOOK_SECRET:-}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8005/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       redis:
         condition: service_healthy
       auth:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   redis_data:

@@ -1,4 +1,3 @@
-import React from 'react'
 import { Navigate } from 'react-router-dom'
 import Step1setup from '../components/interview/Step1setup'
 

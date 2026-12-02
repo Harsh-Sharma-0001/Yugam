@@ -1,14 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import {
   FiCheckCircle,
   FiClock,
-  FiCompass,
   FiMap,
   FiRefreshCw,
-  FiShare2,
   FiTarget,
-  FiTrendingUp,
   FiX,
   FiZap,
 } from 'react-icons/fi';

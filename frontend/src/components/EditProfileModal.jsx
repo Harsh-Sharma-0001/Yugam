@@ -1,91 +1,56 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   FiX,
   FiUser,
-  FiAward,
   FiCheckCircle,
   FiClock,
   FiAlertCircle,
-  FiBriefcase,
-  FiBook,
-  FiPhone,
-  FiLink,
   FiSave,
 } from 'react-icons/fi';
 import { updateProfile } from '../apis/user.api';
 
-function EditProfileModal({ isOpen, onClose, user, onProfileUpdated }) {
+function EditProfileModalForm({ onClose, user, onProfileUpdated }) {
   const role = user?.role || 'student';
   const profile = user?.profile || {};
 
-  const [name, setName] = useState('');
+  const [name, setName] = useState(user?.name || '');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
 
   // Student states
-  const [rollNumber, setRollNumber] = useState('');
-  const [collegeName, setCollegeName] = useState('');
-  const [course, setCourse] = useState('');
-  const [year, setYear] = useState('');
-  const [semester, setSemester] = useState('');
-  const [section, setSection] = useState('');
-  const [currentCGPA, setCurrentCGPA] = useState('');
-  const [tenthPercentage, setTenthPercentage] = useState('');
-  const [twelfthPercentage, setTwelfthPercentage] = useState('');
-  const [contactNumber, setContactNumber] = useState('');
-  const [resumeUrl, setResumeUrl] = useState('');
+  const [rollNumber, setRollNumber] = useState(profile.rollNumber || '');
+  const [collegeName, setCollegeName] = useState(profile.collegeName || '');
+  const [course, setCourse] = useState(profile.course || '');
+  const [year, setYear] = useState(profile.year !== undefined ? String(profile.year) : '');
+  const [semester, setSemester] = useState(profile.semester !== undefined ? String(profile.semester) : '');
+  const [section, setSection] = useState(profile.section || '');
+  const [currentCGPA, setCurrentCGPA] = useState(profile.currentCGPA !== undefined ? String(profile.currentCGPA) : '');
+  const [tenthPercentage, setTenthPercentage] = useState(
+    profile.academics?.tenthPercentage !== undefined
+      ? String(profile.academics.tenthPercentage)
+      : ''
+  );
+  const [twelfthPercentage, setTwelfthPercentage] = useState(
+    profile.academics?.twelfthPercentage !== undefined
+      ? String(profile.academics.twelfthPercentage)
+      : ''
+  );
+  const [contactNumber, setContactNumber] = useState(profile.contactNumber || '');
+  const [resumeUrl, setResumeUrl] = useState(profile.resumeUrl || '');
 
   // Trainer / Admin states
-  const [employeeId, setEmployeeId] = useState('');
-  const [department, setDepartment] = useState('');
-  const [designation, setDesignation] = useState('');
-  const [specializations, setSpecializations] = useState('');
-  const [yearsOfExperience, setYearsOfExperience] = useState('');
-  const [bio, setBio] = useState('');
-
-  useEffect(() => {
-    if (user) {
-      setName(user.name || '');
-      const p = user.profile || {};
-      setRollNumber(p.rollNumber || '');
-      setCollegeName(p.collegeName || '');
-      setCourse(p.course || '');
-      setYear(p.year !== undefined ? String(p.year) : '');
-      setSemester(p.semester !== undefined ? String(p.semester) : '');
-      setSection(p.section || '');
-      setCurrentCGPA(p.currentCGPA !== undefined ? String(p.currentCGPA) : '');
-      setTenthPercentage(
-        p.academics?.tenthPercentage !== undefined
-          ? String(p.academics.tenthPercentage)
-          : ''
-      );
-      setTwelfthPercentage(
-        p.academics?.twelfthPercentage !== undefined
-          ? String(p.academics.twelfthPercentage)
-          : ''
-      );
-      setContactNumber(p.contactNumber || '');
-      setResumeUrl(p.resumeUrl || '');
-
-      setEmployeeId(p.employeeId || '');
-      setDepartment(p.department || '');
-      setDesignation(p.designation || '');
-      setSpecializations(
-        Array.isArray(p.specializations) ? p.specializations.join(', ') : ''
-      );
-      setYearsOfExperience(
-        p.yearsOfExperience !== undefined ? String(p.yearsOfExperience) : ''
-      );
-      setBio(p.bio || '');
-
-      setError(null);
-      setSuccessMsg(null);
-    }
-  }, [user, isOpen]);
-
-  if (!isOpen) return null;
+  const [employeeId, setEmployeeId] = useState(profile.employeeId || '');
+  const [department, setDepartment] = useState(profile.department || '');
+  const [designation, setDesignation] = useState(profile.designation || '');
+  const [specializations, setSpecializations] = useState(
+    Array.isArray(profile.specializations) ? profile.specializations.join(', ') : ''
+  );
+  const [yearsOfExperience, setYearsOfExperience] = useState(
+    profile.yearsOfExperience !== undefined ? String(profile.yearsOfExperience) : ''
+  );
+  const [bio, setBio] = useState(profile.bio || '');
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -655,6 +620,18 @@ function EditProfileModal({ isOpen, onClose, user, onProfileUpdated }) {
         </motion.div>
       </div>
     </AnimatePresence>
+  );
+}
+
+function EditProfileModal({ isOpen, onClose, user, onProfileUpdated }) {
+  if (!isOpen) return null;
+  return (
+    <EditProfileModalForm
+      key={user?._id || 'profile'}
+      onClose={onClose}
+      user={user}
+      onProfileUpdated={onProfileUpdated}
+    />
   );
 }
 

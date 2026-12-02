@@ -207,3 +207,13 @@ export const getLiveRoomBySchedule = async (scheduleId) => {
     return error.response?.data || { success: false, message: error.message };
   }
 };
+
+export const getLiveIceServersApi = async (liveId) => {
+  try {
+    const response = await api.get(`/api/interview/live/${liveId}/ice-servers`);
+    return response.data;
+  } catch (error) {
+    console.warn("getLiveIceServersApi warning (falling back to default STUN):", error?.message);
+    return { success: false, iceServers: null };
+  }
+};

@@ -27,6 +27,7 @@ import {
 import {
   joinLiveRoom,
   completeLiveRoom,
+  getLiveIceServers,
   getLiveRoomReport,
   getLiveRoomBySchedule,
   leaveLiveRoom,
@@ -64,6 +65,7 @@ interviewRouter.post("/live/:liveId/complete", requireRole("trainer"), completeL
 interviewRouter.post("/live/:liveId/leave", requireRole("student", "trainer", "admin"), leaveLiveRoom);
 interviewRouter.get("/live/by-schedule/:scheduleId", requireRole("student", "trainer", "admin"), getLiveRoomBySchedule);
 interviewRouter.get("/live/schedule/:scheduleId", requireRole("student", "trainer", "admin"), getLiveRoomBySchedule);
+interviewRouter.get("/live/:liveId/ice-servers", requireRole("student", "trainer", "admin"), getLiveIceServers);
 interviewRouter.get("/live/:liveId", requireRole("student", "trainer", "admin"), getLiveRoomReport);
 
 // AI Mock Interview Routes

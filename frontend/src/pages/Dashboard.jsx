@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import Sidebar from "../components/Sidebar";
 import Statbox from "../components/Statbox";
 import InterviewGraph from "../components/InterviewGraph";
@@ -14,7 +14,6 @@ import {
   deleteScheduledInterview,
 } from "../apis/interview.api";
 import {
-  getCurrentUser,
   checkAuthStatus,
   AUTH_STATUS,
   getTasks,
@@ -35,11 +34,9 @@ import {
   FiSidebar,
   FiEdit2,
   FiCheckCircle,
-  FiXCircle,
   FiX,
   FiAlertCircle,
   FiPlus,
-  FiSearch,
   FiSend,
   FiUsers,
   FiCheckSquare,
@@ -68,9 +65,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
   const [user, setUser] = useState(propUser || null);
 
   useEffect(() => {
-    if (propUser) {
-      setUser(propUser);
-    } else if (!user) {
+    if (!propUser && !user) {
       window.location.href = "/";
     }
   }, [propUser, user]);
@@ -93,15 +88,22 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
       : (searchParams.get("tab") || "overview")
   );
 
+  const tabParam = searchParams.get("tab");
   useEffect(() => {
-    const tabParam = searchParams.get("tab");
-    if (tabParam === "interviews" || tabParam === "history") {
-      setActiveView("history");
-    } else if (tabParam) {
-      setActiveTab(tabParam);
-      setActiveView("overview");
-    }
-  }, [searchParams]);
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      if (tabParam === "interviews" || tabParam === "history") {
+        setActiveView("history");
+      } else if (tabParam) {
+        setActiveTab(tabParam);
+        setActiveView("overview");
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [tabParam]);
 
   // Interview Stats & History
   const [stats, setStats] = useState({
@@ -118,7 +120,6 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
 
   // Institutional Data States
   const [tasks, setTasks] = useState([]);
-  const [loadingTasks, setLoadingTasks] = useState(false);
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [submitModalTask, setSubmitModalTask] = useState(null);
   const [reviewTaskSubmissions, setReviewTaskSubmissions] = useState(null);
@@ -147,8 +148,6 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
   const [students, setStudents] = useState([]);
   const [trainers, setTrainers] = useState([]);
   const [pendingVerifications, setPendingVerifications] = useState([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [governanceLoading, setGovernanceLoading] = useState(false);
   const [provisionModalOpen, setProvisionModalOpen] = useState(false);
 
   // Task Form State
@@ -215,7 +214,6 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
 
   // Load Tasks
   const fetchTasksList = async () => {
-    setLoadingTasks(true);
     try {
       const res = await getTasks();
       if (res?.success) {
@@ -223,8 +221,6 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
       }
     } catch (e) {
       console.error("fetchTasksList error:", e);
-    } finally {
-      setLoadingTasks(false);
     }
   };
 
@@ -260,7 +256,6 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
   // Load Institution Directory & Pending Verifications (For Admin & Trainer)
   const fetchInstitutionalData = async () => {
     if (role !== "admin" && role !== "trainer") return;
-    setGovernanceLoading(true);
     try {
       const [studentsRes, trainersRes, pendingRes] = await Promise.all([
         getInstitutionUsers({ role: "student" }),
@@ -273,21 +268,34 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
       if (pendingRes?.students) setPendingVerifications(pendingRes.students);
     } catch (e) {
       console.error("fetchInstitutionalData error:", e);
-    } finally {
-      setGovernanceLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchUser();
-    fetchInterviews();
-    fetchTasksList();
-    fetchScheduledList();
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      fetchUser();
+      fetchInterviews();
+      fetchTasksList();
+      fetchScheduledList();
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
     if (user?.role === "admin" || user?.role === "trainer") {
-      fetchInstitutionalData();
+      let active = true;
+      Promise.resolve().then(() => {
+        if (active) {
+          fetchInstitutionalData();
+        }
+      });
+      return () => {
+        active = false;
+      };
     }
   }, [user]);
 

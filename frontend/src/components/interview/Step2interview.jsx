@@ -1,5 +1,4 @@
-import React, { useEffect, useRef } from 'react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import maleVideo from "../../assets/male-ai.mp4"
 import femaleVideo from "../../assets/female-ai.mp4"
 import { AnimatePresence, motion } from "motion/react"
@@ -73,7 +72,7 @@ function Step2interview({ interviewData = {}, user }) {
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort ? recognitionRef.current.abort() : recognitionRef.current.stop();
-        } catch (e) {
+        } catch {
           // ignore cleanup errors on unmount
         }
       }
@@ -139,7 +138,7 @@ function Step2interview({ interviewData = {}, user }) {
           if(userVideoRef.current) userVideoRef.current.srcObject = stream
 
         },100)
-      } catch (error) {
+      } catch {
         setCameraOn(false)
       }
     }
@@ -226,31 +225,6 @@ function Step2interview({ interviewData = {}, user }) {
   }, [selectedVoice]);
 
   useEffect(() => {
-    if (!interviewData) return;
-    const qList = Array.isArray(interviewData.questions) && interviewData.questions.length > 0
-      ? interviewData.questions
-      : interviewData.question
-      ? [interviewData.question]
-      : [];
-
-    const idx = Math.min(
-      Math.max(0, Number(interviewData.currentQuestion) || 0),
-      Math.max(0, qList.length - 1)
-    );
-
-    const activeQ = qList[idx] || interviewData.question || {};
-    setQuestion(activeQ);
-    setCurrentIndex(idx);
-    setTimeLeft(Number(activeQ?.timer) || 60);
-    if (activeQ?.userAnswer) {
-      setAnswer(activeQ.userAnswer);
-    }
-    if (activeQ?.feedback?.feedback) {
-      setFeedback(activeQ.feedback);
-    }
-  }, [interviewData]);
-
-  useEffect(() => {
     if (!selectedVoice || !introSpoken || !question?.question) return;
     const speakQuestion = async () => {
       await new Promise((r) => setTimeout(r, 900));
@@ -259,11 +233,6 @@ function Step2interview({ interviewData = {}, user }) {
       }
     };
     speakQuestion();
-  }, [question]);
-
-  useEffect(() => {
-    setTimeLeft(Number(question?.timer) || 60);
-    setTimerActive(true);
   }, [question]);
 
   useEffect(() => {
@@ -309,6 +278,8 @@ function Step2interview({ interviewData = {}, user }) {
       const nextQ = res.question || {};
       setQuestion(nextQ);
       setCurrentIndex(typeof res.currentQuestion === "number" ? res.currentQuestion : currentIndex + 1);
+      setTimeLeft(Number(nextQ?.timer) || 60);
+      setTimerActive(true);
       setAnswer("");
       setFeedback(null);
     };
@@ -358,6 +329,8 @@ function Step2interview({ interviewData = {}, user }) {
     const nextQ = res.question || {};
     setQuestion(nextQ);
     setCurrentIndex(typeof res.currentQuestion === "number" ? res.currentQuestion : currentIndex + 1);
+    setTimeLeft(Number(nextQ?.timer) || 60);
+    setTimerActive(true);
     setAnswer("");
     setFeedback(null);
   };

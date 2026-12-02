@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   FiUsers,
@@ -8,12 +8,9 @@ import {
   FiBriefcase,
   FiAward,
   FiBook,
-  FiCheckCircle,
-  FiAlertCircle,
   FiChevronDown,
   FiChevronUp,
   FiTag,
-  FiShield,
   FiCalendar,
 } from 'react-icons/fi';
 

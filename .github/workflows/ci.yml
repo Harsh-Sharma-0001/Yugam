@@ -8,7 +8,7 @@ on:
 
 jobs:
   backend-test:
-    name: Backend Test Suite & Security Regression
+    name: Backend Test Suite, Security Audit & Compose Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -45,6 +45,17 @@ jobs:
       - name: Syntax Check All Backend JavaScript Files
         run: find backend -name "*.js" -not -path "*/node_modules/*" -exec node --check {} +
 
+      - name: Validate Docker Compose Configuration
+        run: docker compose -f backend/docker-compose.yml config -q
+        env:
+          MONGODB_URL_AUTH: mongodb://localhost:27017/auth
+          MONGODB_URL_RESUME: mongodb://localhost:27017/resume
+          MONGODB_URL_INTERVIEW: mongodb://localhost:27017/interview
+          MONGODB_URL_ROADMAP: mongodb://localhost:27017/roadmap
+          MONGODB_URL_BILLING: mongodb://localhost:27017/billing
+          GATEWAY_INTERNAL_SECRET: ci-gateway-secret
+          INTERNAL_SERVICE_SECRET: ci-internal-secret
+
       - name: Run Backend Tests
         run: npm test --prefix backend
         env:
@@ -52,8 +63,18 @@ jobs:
           GATEWAY_INTERNAL_SECRET: test-gateway-secret-2026
           INTERNAL_SERVICE_SECRET: test-internal-secret-2026
 
+      - name: Backend Dependency Security Audit
+        continue-on-error: true
+        run: |
+          npm audit --omit=dev --audit-level=high --prefix backend/gateway
+          for dir in backend/services/*; do
+            if [ -f "$dir/package.json" ]; then
+              npm audit --omit=dev --audit-level=high --prefix "$dir"
+            fi
+          done
+
   frontend-build:
-    name: Frontend Build & Type Verification
+    name: Frontend ESLint, Build & Security Audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -69,5 +90,12 @@ jobs:
       - name: Install Frontend Dependencies
         run: npm ci --prefix frontend
 
+      - name: Run Frontend ESLint Gate
+        run: npm run lint --prefix frontend
+
       - name: Build Frontend Application
         run: npm run build --prefix frontend
+
+      - name: Frontend Dependency Security Audit
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high --prefix frontend
