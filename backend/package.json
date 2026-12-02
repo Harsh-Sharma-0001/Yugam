@@ -5,6 +5,9 @@
   "license": "ISC",
   "author": "",
   "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "main": "index.js",
   "scripts": {
     "test": "node --test tests/*.test.js",

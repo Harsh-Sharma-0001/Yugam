@@ -175,6 +175,7 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     const postSpy = vi.spyOn(api, "post").mockImplementation(async (_url, _body, config) => {
       seenKeys.push(config?.headers?.["Idempotency-Key"]);
       if (seenKeys.length <= 2) {
+        await Promise.resolve();
         throw new Error("Transient gateway 504");
       }
       return {
@@ -191,8 +192,12 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     });
 
     const { container } = render(<Scorer setUser={vi.fn()} />);
+
+    // Wait for role catalog request to resolve and select control to become enabled with populated options
     await waitFor(() => {
-      expect(screen.getByText("MERN Stack")).toBeTruthy();
+      const roleSelect = screen.getByLabelText(/Select Target Job Role/i);
+      expect(roleSelect.disabled).toBe(false);
+      expect(screen.getByRole("option", { name: "Java Backend Developer" })).toBeTruthy();
     });
 
     const fileInput = container.querySelector("#resumeFile");
@@ -202,22 +207,37 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     });
     fireEvent.change(fileInput, { target: { files: [pdfFile] } });
 
-    const submitBtn = screen.getByRole("button", { name: /Analyze Resume & Calculate ATS Match/i });
+    const getSubmitBtn = () =>
+      screen.getByRole("button", { name: /Analyze Resume & Calculate ATS Match/i });
 
-    // Attempt 1 fails -> retains key
-    fireEvent.click(submitBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getSubmitBtn().disabled).toBe(false));
 
-    // Retry Attempt 2 with same file + role reuses exact key
-    fireEvent.click(submitBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    // Attempt 1 fails -> wait until error UI renders AND loading resets before retrying
+    fireEvent.click(getSubmitBtn());
+    expect(await screen.findByText(/Transient gateway 504/i)).toBeTruthy();
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(getSubmitBtn().disabled).toBe(false);
+    });
+
+    // Retry Attempt 2 with identical file + role reuses exact same Idempotency-Key
+    fireEvent.click(getSubmitBtn());
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(2);
+      expect(getSubmitBtn().disabled).toBe(false);
+    });
     expect(seenKeys[0]).toBeTruthy();
     expect(seenKeys[1]).toBe(seenKeys[0]);
 
     // Change target role inside the same mounted component -> rotates Idempotency-Key
     fireEvent.click(screen.getByRole("button", { name: "Java Backend" }));
-    fireEvent.click(submitBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(getSubmitBtn().disabled).toBe(false));
+    fireEvent.click(getSubmitBtn());
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(3);
+      expect(screen.queryByText("resume.pdf")).toBeNull();
+    });
 
     expect(seenKeys[2]).toBeTruthy();
     expect(seenKeys[2]).not.toBe(seenKeys[0]);
@@ -230,6 +250,7 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     const postSpy = vi.spyOn(api, "post").mockImplementation(async (_url, _body, config) => {
       seenKeys.push(config?.headers?.["Idempotency-Key"]);
       if (seenKeys.length <= 2) {
+        await Promise.resolve();
         throw new Error("Simulated LLM timeout");
       }
       return {
@@ -242,26 +263,42 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     });
 
     render(<Roadmap setUser={vi.fn()} />);
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/api/roadmap/all"));
+
     const roleInput = screen.getByPlaceholderText(/Type or select a target role/i);
     fireEvent.change(roleInput, { target: { value: "Backend Developer" } });
 
-    const generateBtn = screen.getByRole("button", { name: /Generate Roadmap/i });
+    const getGenerateBtn = () =>
+      screen.getByRole("button", { name: /Generate Roadmap/i });
 
-    // Attempt 1 fails -> retains key
-    fireEvent.click(generateBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getGenerateBtn().disabled).toBe(false));
 
-    // Retry Attempt 2 with identical role + package reuses exact key
-    fireEvent.click(generateBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    // Attempt 1 fails -> wait for error banner AND button re-enable before retrying
+    fireEvent.click(getGenerateBtn());
+    expect(
+      await screen.findByText(/Something went wrong while generating your roadmap\. Please try again\./i)
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      expect(getGenerateBtn().disabled).toBe(false);
+    });
+
+    // Retry Attempt 2 with identical role + package reuses exact same Idempotency-Key
+    fireEvent.click(getGenerateBtn());
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledTimes(2);
+      expect(getGenerateBtn().disabled).toBe(false);
+    });
     expect(seenKeys[0]).toBeTruthy();
     expect(seenKeys[1]).toBe(seenKeys[0]);
 
     // Change package tier inside the same mounted component -> rotates Idempotency-Key
     fireEvent.click(screen.getByRole("button", { name: "30 LPA" }));
-    fireEvent.click(generateBtn);
-    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(getGenerateBtn().disabled).toBe(false));
+    fireEvent.click(getGenerateBtn());
 
+    expect(await screen.findByTestId("roadmap-result")).toBeTruthy();
+    expect(postSpy).toHaveBeenCalledTimes(3);
     expect(seenKeys[2]).toBeTruthy();
     expect(seenKeys[2]).not.toBe(seenKeys[0]);
     consoleSpy.mockRestore();
