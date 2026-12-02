@@ -114,9 +114,10 @@ export async function executeTwoPhaseRefund({
 
 /**
  * Resolves a fenced late completion (`reserved` lease superseded before handler finished).
- * - If status is `"refund_pending"`, atomically cancels the pending refund back to `"completed"`
- *   to avoid double-charging the user while a refund is in flight.
- * - Only re-debits if the reservation was already `"refunded"`.
+ * - Never transitions `"refund_pending"` back to `"completed"`, because the reconciler's HTTP
+ *   refund call may already be in flight to Auth Service.
+ * - For both `"refund_pending"` and `"refunded"`, re-debits cleanly under the distinct
+ *   `:reclaim-<fencingToken>` idempotency key so the user is charged at most once.
  */
 export async function resolveFencedLateCompletion({
   CoinReservationModel,
@@ -130,41 +131,13 @@ export async function resolveFencedLateCompletion({
   deductCoinsFn,
   requiredCoins = 10,
 }) {
-  let latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
+  const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
   console.error("[ReconciliationAlert] Late completion blocked by fencing token:", {
     action,
     expectedFencingToken: fencingToken,
     currentStatus: latestResv?.status,
     currentFencingToken: latestResv?.fencingToken,
   });
-
-  if (latestResv?.status === "refund_pending") {
-    const cancelled = await CoinReservationModel.findOneAndUpdate(
-      {
-        reservationId,
-        status: "refund_pending",
-        fencingToken: Number(latestResv.fencingToken),
-      },
-      {
-        $set: {
-          status: "completed",
-          resourceId: String(resourceId || ""),
-          responseSnapshot,
-          refundLeaseExpiresAt: null,
-          nextRefundRetryAt: null,
-        },
-        $inc: { fencingToken: 1 },
-      },
-      { returnDocument: "after" }
-    );
-
-    if (cancelled) {
-      return { recovered: true, mode: "cancelled_refund_pending", coinRes: null };
-    }
-
-    // Re-read in case background reconciler finalized refund concurrently
-    latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
-  }
 
   if (latestResv?.status === "completed") {
     return {
@@ -177,7 +150,7 @@ export async function resolveFencedLateCompletion({
     };
   }
 
-  if (latestResv?.status !== "refunded") {
+  if (latestResv?.status !== "refund_pending" && latestResv?.status !== "refunded") {
     return {
       recovered: false,
       statusCode: 409,
@@ -188,25 +161,41 @@ export async function resolveFencedLateCompletion({
     };
   }
 
+  const reclaimToken = Number(latestResv.fencingToken ?? Number(fencingToken) + 1);
   try {
     const coinRes = await deductCoinsFn({
       userId,
       action,
-      reservationId: `${reservationId}:reclaim-${latestResv.fencingToken ?? Number(fencingToken) + 1}`,
+      reservationId: `${reservationId}:reclaim-${reclaimToken}`,
       sessionId,
     });
     const finalSnapshot = { ...responseSnapshot, interviewCoin: coinRes?.interviewCoin };
-    await CoinReservationModel.updateOne(
-      { reservationId },
-      {
-        $set: {
-          status: "completed",
-          resourceId: String(resourceId || ""),
-          responseSnapshot: finalSnapshot,
-          fencingToken: Number(latestResv.fencingToken ?? fencingToken) + 1,
-        },
-      }
-    ).catch(() => {});
+
+    if (latestResv.status === "refunded") {
+      await CoinReservationModel.updateOne(
+        { reservationId, status: "refunded" },
+        {
+          $set: {
+            status: "completed",
+            resourceId: String(resourceId || ""),
+            responseSnapshot: finalSnapshot,
+            fencingToken: reclaimToken + 1,
+          },
+        }
+      ).catch(() => {});
+    } else {
+      // Keep status === "refund_pending" intact so in-flight or retried Auth refund completes to "refunded".
+      await CoinReservationModel.updateOne(
+        { reservationId, status: "refund_pending" },
+        {
+          $set: {
+            resourceId: String(resourceId || ""),
+            responseSnapshot: finalSnapshot,
+          },
+        }
+      ).catch(() => {});
+    }
+
     return { recovered: true, mode: "reclaimed", coinRes };
   } catch (reclaimErr) {
     if (reclaimErr?.status === 402) {
@@ -226,7 +215,7 @@ export async function resolveFencedLateCompletion({
       statusCode: 409,
       body: {
         success: false,
-        message: "Reservation lease expired and was already refunded. Please retry.",
+        message: "Reservation lease expired and refund is in progress. Please retry.",
       },
     };
   }

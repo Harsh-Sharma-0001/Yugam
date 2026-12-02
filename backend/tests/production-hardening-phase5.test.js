@@ -651,27 +651,98 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     assert.equal(store.get("resv-unbounded").status, "refund_pending");
     assert.ok(store.get("resv-unbounded").refundAttempts >= 7);
 
-    // Fenced late completion cancels refund_pending back to completed WITHOUT calling deductCoinsFn
-    let deductCalled = 0;
+    // In-flight P0-01 race: while reconciler refund is in-flight (`status === "refund_pending"`),
+    // resolveFencedLateCompletion MUST NOT overwrite `refund_pending` -> `completed`, and MUST
+    // re-debit via `:reclaim-<token>`. When the in-flight refund finishes, original record transitions to `refunded`.
+    store.set("resv-inflight-race", {
+      _id: "mock-resv-race",
+      reservationId: "resv-inflight-race",
+      feature: "resume",
+      userId: "u1",
+      sessionId: "s1",
+      status: "reserved",
+      fencingToken: 1,
+      refundAttempts: 0,
+      nextRefundRetryAt: null,
+      refundLeaseExpiresAt: null,
+      createdAt: new Date(Date.now() - 600_000),
+      leaseExpiresAt: new Date(Date.now() - 60_000),
+    });
+
+    let ledgerBalance = 70; // user started with 100 and had 30 debited for resv-inflight-race
+    let releaseRefundHttp;
+    const refundHttpGate = new Promise((resolve) => {
+      releaseRefundHttp = resolve;
+    });
+
+    const reconcilePromise = reconcileStaleReservations({
+      CoinReservationModel: MockModel,
+      feature: "resume",
+      action: "RESUME_REVIEW",
+      findCreatedResourceFn: async () => null,
+      refundCoinsFn: async () => {
+        await refundHttpGate;
+        ledgerBalance += 30;
+        return { ok: true, success: true, interviewCoin: ledgerBalance };
+      },
+    });
+
+    // Yield microtasks so Pass A claims resv-inflight-race -> refund_pending and stalls on refundHttpGate
+    await new Promise((r) => setTimeout(r, 15));
+    const raceDoc = store.get("resv-inflight-race");
+    assert.equal(raceDoc.status, "refund_pending");
+    assert.equal(raceDoc.fencingToken, 2);
+
+    const deductCalls = [];
     const recovered = await resolveFencedLateCompletion({
       CoinReservationModel: MockModel,
-      reservationId: "resv-unbounded",
+      reservationId: "resv-inflight-race",
       userId: "u1",
       action: "RESUME_REVIEW",
       sessionId: "s1",
       resourceId: "res-123",
       responseSnapshot: { ok: true },
       fencingToken: 1,
-      deductCoinsFn: async () => {
-        deductCalled++;
-        return { interviewCoin: 90 };
+      deductCoinsFn: async (args) => {
+        deductCalls.push(args);
+        ledgerBalance -= 30;
+        return { interviewCoin: ledgerBalance };
       },
       requiredCoins: 30,
     });
     assert.equal(recovered.recovered, true);
-    assert.equal(recovered.mode, "cancelled_refund_pending");
-    assert.equal(deductCalled, 0);
-    assert.equal(store.get("resv-unbounded").status, "completed");
+    assert.equal(recovered.mode, "reclaimed");
+    assert.equal(deductCalls.length, 1);
+    assert.equal(deductCalls[0].reservationId, "resv-inflight-race:reclaim-2");
+    assert.equal(raceDoc.status, "refund_pending", "Must preserve refund_pending while HTTP refund is in flight");
+
+    // Now finish in-flight HTTP refund -> reconciler moves original record cleanly to "refunded"
+    releaseRefundHttp();
+    const recSummary = await reconcilePromise;
+    assert.equal(recSummary.refunded, 1);
+    assert.equal(raceDoc.status, "refunded");
+    assert.equal(ledgerBalance, 70, "Net charge after refund + reclaim debit must be exact 1x fee (30)");
+
+    // Insufficient coin balance during reclaim must reject 402 and withhold artifact
+    const fail402 = await resolveFencedLateCompletion({
+      CoinReservationModel: MockModel,
+      reservationId: "resv-inflight-race",
+      userId: "u1",
+      action: "RESUME_REVIEW",
+      sessionId: "s1",
+      resourceId: "res-402",
+      responseSnapshot: { ok: true },
+      fencingToken: 1,
+      deductCoinsFn: async () => {
+        const err = new Error("Insufficient coins");
+        err.status = 402;
+        err.data = { interviewCoin: 5, required: 30 };
+        throw err;
+      },
+      requiredCoins: 30,
+    });
+    assert.equal(fail402.recovered, false);
+    assert.equal(fail402.statusCode, 402);
   });
 
   test("9. RC3: Bare FRONTEND_URL check, ambiguous Brevo delivery_uncertain, and PDF destroy on abort", async () => {
