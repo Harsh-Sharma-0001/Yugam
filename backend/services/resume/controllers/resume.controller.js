@@ -21,6 +21,7 @@ import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
 import { createLogger } from "../../../shared/logger.js";
 import {
   executeTwoPhaseRefund,
+  resolveFencedLateCompletion,
   reconcileStaleReservations,
 } from "../../../shared/utils/coinReservationHelper.js";
 
@@ -363,48 +364,24 @@ export function createUploadResumeHandler({
           );
 
           if (!completedDoc) {
-            const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
-            console.error("[ReconciliationAlert] Resume late completion blocked by fencing token:", {
-              reservationId,
-              userId: String(userId),
-              expectedFencingToken: fencingToken,
-              currentStatus: latestResv?.status,
-              currentFencingToken: latestResv?.fencingToken,
-            });
-            // Reconciler already refunded original deduction — prevent double refund in catch
             deductedCoins = false;
-            try {
-              coinRes = await deductCoinsFn({
-                userId,
-                action: "RESUME_SCORE",
-                reservationId: `${reservationId}:reclaim-${latestResv?.fencingToken ?? fencingToken + 1}`,
-                sessionId,
-              });
-              responseSnapshot.interviewCoin = coinRes?.interviewCoin;
-              await CoinReservationModel.updateOne(
-                { reservationId },
-                {
-                  $set: {
-                    status: "completed",
-                    resourceId: String(resume?._id || ""),
-                    responseSnapshot,
-                    fencingToken: Number(latestResv?.fencingToken ?? fencingToken) + 1,
-                  },
-                }
-              ).catch(() => {});
-            } catch (reclaimErr) {
-              if (reclaimErr?.status === 402) {
-                return res.status(402).json({
-                  success: false,
-                  message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
-                  interviewCoin: reclaimErr.data?.interviewCoin,
-                  required: reclaimErr.data?.required || 10,
-                });
-              }
-              return res.status(409).json({
-                success: false,
-                message: "Reservation lease expired and was already refunded. Please retry.",
-              });
+            const reclaim = await resolveFencedLateCompletion({
+              CoinReservationModel,
+              reservationId,
+              userId,
+              action: "RESUME_SCORE",
+              sessionId,
+              resourceId: resume?._id,
+              responseSnapshot,
+              fencingToken,
+              deductCoinsFn,
+              requiredCoins: 10,
+            });
+            if (!reclaim.recovered) {
+              return res.status(reclaim.statusCode).json(reclaim.body);
+            }
+            if (reclaim.coinRes?.interviewCoin !== undefined) {
+              responseSnapshot.interviewCoin = reclaim.coinRes.interviewCoin;
             }
           }
         } else {
@@ -557,7 +534,10 @@ export function createGetResumeHandler({
         resume,
       });
     } catch (error) {
-      console.error("Get Resume Error:", error);
+      logger.error("Get resume failed", {
+        message: error?.message,
+        code: error?.code,
+      });
 
       return res.status(500).json({
         success: false,

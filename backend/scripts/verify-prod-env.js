@@ -239,6 +239,9 @@ export function validateProductionEnvironment(env = process.env) {
       if (isLocalHostname(parsedUrl.hostname)) {
         errors.push("FRONTEND_URL must not reference localhost/loopback in production.");
       }
+      if (frontendUrlRaw !== parsedUrl.origin) {
+        errors.push("FRONTEND_URL must be a bare origin (no path, query string, or trailing slash) to match browser Origin headers.");
+      }
     }
   }
 

@@ -141,7 +141,7 @@ describe("Production Hardening Phase 4 — Behavioral Regression Tests", () => {
       RoadmapModel,
       refundCoinsFn: async () => {
         refundCount++;
-        return { interviewCoin: 150 };
+        return { ok: true, success: true, interviewCoin: 150 };
       },
     });
 
@@ -195,7 +195,7 @@ describe("Production Hardening Phase 4 — Behavioral Regression Tests", () => {
       },
       refundCoinsFn: async () => {
         refundCount++;
-        return { interviewCoin: 150 };
+        return { ok: true, success: true, interviewCoin: 150 };
       },
       redisClient: { get: async () => null, set: async () => "OK", del: async () => 1 },
     });

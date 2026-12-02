@@ -470,7 +470,7 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
         deductCoinsFn: async () => ({ interviewCoin: 80 }),
         refundCoinsFn: async (args) => {
           refundCalls.push(args);
-          return { interviewCoin: 100 };
+          return { ok: true, success: true, interviewCoin: 100 };
         },
         graphInvokeFn: async () => {
           throw new Error("Groq upstream unavailable");
@@ -505,7 +505,7 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
         RoadmapModel: MockRoadmapModel,
         refundCoinsFn: async (args) => {
           refundCalls.push(args);
-          return { interviewCoin: 100 };
+          return { ok: true, success: true, interviewCoin: 100 };
         },
       });
 
@@ -844,8 +844,9 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.equal(saved.status, "refund_pending", "Must stay refund_pending instead of false refunded/failed");
       assert.equal(saved.refundAttempts, 1);
 
-      // Reconcile once while refundLease is expired and Auth comes back online
+      // Reconcile once while refundLease and retry backoff are expired and Auth comes back online
       saved.refundLeaseExpiresAt = new Date(Date.now() - 10_000);
+      saved.nextRefundRetryAt = new Date(Date.now() - 10_000);
       authUp = true;
       const reconcileInterview = createReconcileStaleInterviewReservations({
         CoinReservationModel: MockModel,

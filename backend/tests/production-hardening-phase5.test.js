@@ -20,6 +20,14 @@ import { executeGuardedWorkspaceFlush, attachSocketRedisAdapter } from "../servi
 import { proxyWithHeaders } from "../gateway/utils/proxyWithHeaders.js";
 import { createCsrfOriginMiddleware } from "../gateway/middleware/csrfOrigin.js";
 import { createProcessPendingNotifications } from "../services/interview/services/email.service.js";
+import {
+  isRefundConfirmed,
+  computeRefundRetryAt,
+  executeTwoPhaseRefund,
+  resolveFencedLateCompletion,
+  reconcileStaleReservations,
+} from "../shared/utils/coinReservationHelper.js";
+import { validateProductionEnvironment } from "../scripts/verify-prod-env.js";
 
 after(async () => {
   try {
@@ -537,5 +545,253 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
       headers: {},
     });
     assert.equal(webhookPost.passed, true);
+  });
+
+  test("8. RC3: Strict refund confirmation, unbounded refund_pending retries, & fenced cancellation without double-debit", async () => {
+    assert.equal(isRefundConfirmed(null), false);
+    assert.equal(isRefundConfirmed({}), false);
+    assert.equal(isRefundConfirmed({ ok: true }), false);
+    assert.equal(isRefundConfirmed({ success: true }), false);
+    assert.equal(isRefundConfirmed({ ok: false, success: true }), false);
+    assert.equal(isRefundConfirmed({ ok: true, success: false }), false);
+    assert.equal(isRefundConfirmed({ ok: true, success: true }), true);
+
+    const retry1 = computeRefundRetryAt(1, 0);
+    const retry4 = computeRefundRetryAt(4, 0);
+    const retry10 = computeRefundRetryAt(10, 0);
+    assert.equal(retry1.getTime(), 60_000);
+    assert.equal(retry4.getTime(), 8 * 60_000);
+    assert.equal(retry10.getTime(), 60 * 60 * 1000);
+
+    const store = new Map([
+      [
+        "resv-unbounded",
+        {
+          _id: "mock-resv-unbounded",
+          reservationId: "resv-unbounded",
+          feature: "resume",
+          userId: "u1",
+          sessionId: "s1",
+          status: "reserved",
+          fencingToken: 1,
+          refundAttempts: 0,
+          nextRefundRetryAt: null,
+          refundLeaseExpiresAt: null,
+          createdAt: new Date(Date.now() - 600_000),
+          leaseExpiresAt: new Date(Date.now() - 60_000),
+        },
+      ],
+    ]);
+
+    const MockModel = {
+      async findOne(filter) {
+        return store.get(filter.reservationId) || null;
+      },
+      async findOneAndUpdate(filter, update) {
+        const rec =
+          (filter.reservationId && store.get(filter.reservationId)) ||
+          [...store.values()].find((r) => String(r._id) === String(filter._id));
+        if (!rec) return null;
+        if (filter.status && rec.status !== filter.status) return null;
+        if (filter.fencingToken !== undefined && rec.fencingToken !== filter.fencingToken) return null;
+        if (update.$set) Object.assign(rec, update.$set);
+        if (update.$inc) {
+          for (const [k, v] of Object.entries(update.$inc)) {
+            rec[k] = (rec[k] || 0) + v;
+          }
+        }
+        return { ...rec };
+      },
+      find(query) {
+        const matched = [...store.values()].filter(
+          (r) => (!query.feature || r.feature === query.feature) && (!query.status || r.status === query.status)
+        );
+        return {
+          sort() {
+            return {
+              limit: async () => matched.map((r) => ({ ...r })),
+            };
+          },
+        };
+      },
+      async updateOne(filter, update) {
+        const rec =
+          (filter.reservationId && store.get(filter.reservationId)) ||
+          [...store.values()].find((r) => String(r._id) === String(filter._id));
+        if (rec && update.$set) Object.assign(rec, update.$set);
+      },
+    };
+
+    // Unconfirmed empty `{}` refund response must stay refund_pending with backoff
+    const res1 = await executeTwoPhaseRefund({
+      CoinReservationModel: MockModel,
+      reservationId: "resv-unbounded",
+      userId: "u1",
+      action: "RESUME_REVIEW",
+      sessionId: "s1",
+      fencingToken: 1,
+      refundCoinsFn: async () => ({}),
+    });
+    assert.equal(res1.status, "refund_pending");
+    assert.equal(store.get("resv-unbounded").status, "refund_pending");
+    assert.ok(store.get("resv-unbounded").nextRefundRetryAt instanceof Date);
+
+    // Simulate > 5 attempts failing during reconciliation: NEVER dead-ends in "failed"
+    for (let i = 0; i < 6; i++) {
+      store.get("resv-unbounded").nextRefundRetryAt = new Date(Date.now() - 1000);
+      store.get("resv-unbounded").refundLeaseExpiresAt = new Date(Date.now() - 1000);
+      await reconcileStaleReservations({
+        CoinReservationModel: MockModel,
+        feature: "resume",
+        action: "RESUME_REVIEW",
+        findCreatedResourceFn: async () => null,
+        refundCoinsFn: async () => null,
+      });
+    }
+    assert.equal(store.get("resv-unbounded").status, "refund_pending");
+    assert.ok(store.get("resv-unbounded").refundAttempts >= 7);
+
+    // Fenced late completion cancels refund_pending back to completed WITHOUT calling deductCoinsFn
+    let deductCalled = 0;
+    const recovered = await resolveFencedLateCompletion({
+      CoinReservationModel: MockModel,
+      reservationId: "resv-unbounded",
+      userId: "u1",
+      action: "RESUME_REVIEW",
+      sessionId: "s1",
+      resourceId: "res-123",
+      responseSnapshot: { ok: true },
+      fencingToken: 1,
+      deductCoinsFn: async () => {
+        deductCalled++;
+        return { interviewCoin: 90 };
+      },
+      requiredCoins: 30,
+    });
+    assert.equal(recovered.recovered, true);
+    assert.equal(recovered.mode, "cancelled_refund_pending");
+    assert.equal(deductCalled, 0);
+    assert.equal(store.get("resv-unbounded").status, "completed");
+  });
+
+  test("9. RC3: Bare FRONTEND_URL check, ambiguous Brevo delivery_uncertain, and PDF destroy on abort", async () => {
+    const baseProdEnv = {
+      NODE_ENV: "production",
+      REQUIRE_MONGO_TRANSACTIONS: "true",
+      GATEWAY_INTERNAL_SECRET: "a_very_strong_gateway_secret_value_123456",
+      INTERNAL_SERVICE_SECRET: "a_very_strong_internal_secret_value_123456",
+      REDIS_PASSWORD: "strong_redis_password_123456",
+      REDIS_URL: "rediss://default:strong_redis_password_123456@redis.prod.internal:6379",
+      MONGODB_URL_AUTH: "mongodb+srv://user:pass@cluster.mongodb.net/auth?retryWrites=true",
+      MONGODB_URL_RESUME: "mongodb+srv://user:pass@cluster.mongodb.net/resume?retryWrites=true",
+      MONGODB_URL_INTERVIEW: "mongodb+srv://user:pass@cluster.mongodb.net/interview?retryWrites=true",
+      MONGODB_URL_ROADMAP: "mongodb+srv://user:pass@cluster.mongodb.net/roadmap?retryWrites=true",
+      MONGODB_URL_BILLING: "mongodb+srv://user:pass@cluster.mongodb.net/billing?retryWrites=true",
+      FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        type: "service_account",
+        project_id: "yugam-prod",
+        private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+      }),
+      RAZORPAY_KEY_ID: "rzp_live_1234567890",
+      RAZORPAY_KEY_SECRET: "live_secret_1234567890abcdef",
+      RAZORPAY_WEBHOOK_SECRET: "webhook_secret_1234567890abcdef",
+      GROQ_API_KEY: "gsk_live_key_1234567890abcdef",
+      YOUTUBE_API_KEY: "AIzaSyProdValidYouTubeKey12345",
+      BREVO_API_KEY: "xkeysib-prod-99887766554433221100",
+      CODEBOX_URL: "https://codebox.yugam.io",
+      CODEBOX_AUTH_TOKEN: "codebox_auth_token_123456",
+      TURN_URLS: "turn:turn.yugam.io:3478,turns:turn.yugam.io:5349",
+      TURN_STATIC_SECRET: "turn_hmac_static_secret_987654",
+    };
+
+    const withSlash = validateProductionEnvironment({
+      ...baseProdEnv,
+      FRONTEND_URL: "https://app.yugam.io/",
+    });
+    assert.equal(withSlash.ok, false);
+    assert.ok(withSlash.errors.some((e) => /bare origin/i.test(e)));
+
+    const cleanOrigin = validateProductionEnvironment({
+      ...baseProdEnv,
+      FRONTEND_URL: "https://app.yugam.io",
+    });
+    assert.equal(cleanOrigin.ok, true);
+
+    // P1-11: Ambiguous 504/network error marks delivery_uncertain + preserves providerIdempotencyKey
+    const emailJobs = [
+      {
+        _id: "em-ambig",
+        status: "pending",
+        attemptCount: 0,
+        maxAttempts: 3,
+        nextRetryAt: new Date(Date.now() - 1000),
+        idempotencyKey: "sched-ambig:1",
+        providerIdempotencyKey: null,
+        recipientEmail: "stu@yugam.io",
+        recipientName: "Stu",
+        recipientVerified: true,
+        notificationType: "INTERVIEW_SCHEDULED",
+        payload: { title: "SysDesign", scheduledAt: new Date().toISOString() },
+      },
+    ];
+    const MockEmailModel = {
+      find() {
+        return {
+          sort() {
+            return {
+              limit: async () => emailJobs.map((j) => ({ ...j })),
+            };
+          },
+        };
+      },
+      async findOneAndUpdate(filter, update) {
+        const job = emailJobs.find((j) => String(j._id) === String(filter._id));
+        if (!job) return null;
+        if (filter.claimToken && job.claimToken !== filter.claimToken) return null;
+        if (update.$set) Object.assign(job, update.$set);
+        if (update.$inc) {
+          for (const [k, v] of Object.entries(update.$inc)) {
+            job[k] = (job[k] || 0) + v;
+          }
+        }
+        return { ...job };
+      },
+    };
+    const emailWorker = createProcessPendingNotifications({
+      EmailNotificationModel: MockEmailModel,
+      sendViaBrevoFn: async () => {
+        const err = new Error("Brevo API error (504): Gateway Timeout");
+        err.statusCode = 504;
+        err.isAmbiguousDelivery = true;
+        throw err;
+      },
+    });
+    await emailWorker();
+    assert.equal(emailJobs[0].status, "delivery_uncertain");
+    assert.equal(emailJobs[0].providerIdempotencyKey, "sched-ambig:1");
+
+    // P2-02: pdf.destroy() called immediately when timeout signal fires
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "yugam-pdf-abort-"));
+    const fakePdf = path.join(tmpDir, "slow.pdf");
+    await fs.writeFile(fakePdf, Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"));
+    let destroyCount = 0;
+    class SlowPdfParser {
+      async getText() {
+        await new Promise((r) => setTimeout(r, 250));
+        return { text: "too late" };
+      }
+      async destroy() {
+        destroyCount++;
+      }
+    }
+    try {
+      await assert.rejects(
+        () => extractText(fakePdf, { PDFParseClass: SlowPdfParser, timeoutMs: 30 }),
+        (err) => err?.isTimeout === true && err?.statusCode === 504
+      );
+      assert.ok(destroyCount >= 1, "pdf.destroy() must run immediately when AbortSignal fires");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

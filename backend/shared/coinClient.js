@@ -70,8 +70,8 @@ export const refundCoins = async ({
       signal: AbortSignal.timeout(COIN_CLIENT_TIMEOUT_MS),
     });
 
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data?.success === false) {
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.success !== true) {
       console.warn("[CoinClient] Refund rejected by Auth Service", {
         status: response.status,
         action,
@@ -79,7 +79,7 @@ export const refundCoins = async ({
       return null;
     }
 
-    return { ok: true, success: true, ...data };
+    return { ...data, ok: true, success: true };
   } catch (err) {
     console.error("[CoinClient] Automatic coin refund request failed", {
       action,

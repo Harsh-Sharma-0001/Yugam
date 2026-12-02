@@ -12,12 +12,16 @@ import { getInterviewCacheKey, invalidateInterviewCache, clampScore } from "../u
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import { createLogger } from "../../../shared/logger.js";
 import { sanitizeInterviewFeedbackOutput } from "../agents/feedback.agent.js";
 import { sanitizeInterviewSummaryOutput } from "../agents/summary.agent.js";
 import {
     executeTwoPhaseRefund,
+    resolveFencedLateCompletion,
     reconcileStaleReservations,
 } from "../../../shared/utils/coinReservationHelper.js";
+
+const logger = createLogger("interview-service");
 
 const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
 export const INTERVIEW_RESERVATION_LEASE_MS = 5 * 60 * 1000;
@@ -182,40 +186,25 @@ export function createStartInterviewHandler({
                     );
 
                     if (!completedDoc) {
-                        const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
-                        deductedCoins = false;
-                        try {
-                            coinRes = await deductCoinsFn({
-                                userId,
-                                action: "INTERVIEW_START",
-                                reservationId: `${reservationId}:reclaim-${latestResv?.fencingToken ?? fencingToken + 1}`,
-                                sessionId,
-                            });
+                        const recovery = await resolveFencedLateCompletion({
+                            CoinReservationModel,
+                            reservationId,
+                            userId,
+                            action: "INTERVIEW_START",
+                            sessionId,
+                            resourceId: interview?._id,
+                            responseSnapshot,
+                            fencingToken,
+                            deductCoinsFn,
+                            requiredCoins: 50,
+                        });
+                        if (!recovery.recovered) {
+                            deductedCoins = false;
+                            return res.status(recovery.statusCode).json(recovery.body);
+                        }
+                        if (recovery.mode === "reclaimed" && recovery.coinRes) {
+                            coinRes = recovery.coinRes;
                             responseSnapshot.interviewCoin = coinRes?.interviewCoin;
-                            await CoinReservationModel.updateOne(
-                                { reservationId },
-                                {
-                                    $set: {
-                                        status: "completed",
-                                        resourceId: String(interview?._id || ""),
-                                        responseSnapshot,
-                                        fencingToken: Number(latestResv?.fencingToken ?? fencingToken) + 1,
-                                    },
-                                }
-                            ).catch(() => {});
-                        } catch (reclaimErr) {
-                            if (reclaimErr?.status === 402) {
-                                return res.status(402).json({
-                                    success: false,
-                                    message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
-                                    interviewCoin: reclaimErr.data?.interviewCoin,
-                                    required: reclaimErr.data?.required || 50,
-                                });
-                            }
-                            return res.status(409).json({
-                                success: false,
-                                message: "Reservation lease expired and was already refunded. Please retry.",
-                            });
                         }
                     }
                 } else {
@@ -240,7 +229,7 @@ export function createStartInterviewHandler({
 
             return res.status(200).json(responseSnapshot);
         } catch (error) {
-            console.error("startInterview error:", error);
+            logger.error("startInterview failed", { message: error?.message, code: error?.code });
 
             // Durable two-phase refund if coins were deducted
             let refundedBalance;
@@ -402,17 +391,20 @@ export const submitAnswer = async (req, res) => {
         let result;
         try {
             result = await withTimeout(
-                () =>
-                    graph.invoke({
-                        action: "feedback",
-                        question: currentQuestion.question,
-                        answer: trimmedAnswer,
-                        difficulty: currentQuestion.difficulty,
-                        completed,
-                        role: interview.role,
-                        type: interview.type,
-                        questions: interview.questions,
-                    }),
+                (signal) =>
+                    graph.invoke(
+                        {
+                            action: "feedback",
+                            question: currentQuestion.question,
+                            answer: trimmedAnswer,
+                            difficulty: currentQuestion.difficulty,
+                            completed,
+                            role: interview.role,
+                            type: interview.type,
+                            questions: interview.questions,
+                        },
+                        { signal }
+                    ),
                 INTERVIEW_LLM_TIMEOUT_MS,
                 "Interview evaluation LLM",
                 504

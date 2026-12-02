@@ -91,6 +91,10 @@ const emailNotificationSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    providerIdempotencyKey: {
+      type: String,
+      default: null,
+    },
     sentAt: {
       type: Date,
       default: null,

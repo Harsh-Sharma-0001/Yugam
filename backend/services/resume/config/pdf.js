@@ -17,7 +17,7 @@ function createPdfBadRequestError(message) {
  * Extracts bounded text from a PDF file with a strict 10s deadline and 60,000-character cap.
  * Rejects empty, corrupted, or password-protected/encrypted PDFs with 400 statusCode.
  */
-const extractText = async (filePath, { PDFParseClass = PDFParse } = {}) => {
+const extractText = async (filePath, { PDFParseClass = PDFParse, timeoutMs = PDF_EXTRACTION_TIMEOUT_MS } = {}) => {
   return withTimeout(
     async (signal) => {
       const buffer = await fs.readFile(filePath, { signal });
@@ -28,6 +28,19 @@ const extractText = async (filePath, { PDFParseClass = PDFParse } = {}) => {
       const pdf = new PDFParseClass({
         data: buffer,
       });
+      let abortHandler = null;
+      if (signal && typeof signal.addEventListener === "function") {
+        abortHandler = () => {
+          Promise.resolve()
+            .then(() => pdf.destroy())
+            .catch(() => {});
+        };
+        if (signal.aborted) {
+          abortHandler();
+        } else {
+          signal.addEventListener("abort", abortHandler, { once: true });
+        }
+      }
 
       try {
         const result = await pdf.getText();
@@ -47,6 +60,9 @@ const extractText = async (filePath, { PDFParseClass = PDFParse } = {}) => {
         }
         throw err;
       } finally {
+        if (signal && abortHandler && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", abortHandler);
+        }
         try {
           await Promise.race([
             pdf.destroy(),
@@ -57,7 +73,7 @@ const extractText = async (filePath, { PDFParseClass = PDFParse } = {}) => {
         }
       }
     },
-    PDF_EXTRACTION_TIMEOUT_MS,
+    timeoutMs,
     "PDF text extraction",
     504
   );

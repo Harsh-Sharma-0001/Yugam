@@ -73,6 +73,9 @@ export async function sendViaBrevo({
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
+  }).catch((networkErr) => {
+    networkErr.isAmbiguousDelivery = true;
+    throw networkErr;
   });
 
   if (!response.ok) {
@@ -81,13 +84,22 @@ export async function sendViaBrevo({
       const errJson = await response.json();
       errorDetail = errJson.message || JSON.stringify(errJson);
     } catch {
-      errorDetail = await response.text();
+      errorDetail = await response.text().catch(() => "");
     }
     console.error("[EmailService] Delivery failed with HTTP", response.status);
-    throw new Error(`Brevo API error (${response.status}): ${errorDetail}`);
+    const apiErr = new Error(`Brevo API error (${response.status}): ${errorDetail}`);
+    apiErr.statusCode = response.status;
+    apiErr.isAmbiguousDelivery = response.status >= 500;
+    throw apiErr;
   }
 
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (parseErr) {
+    parseErr.isAmbiguousDelivery = true;
+    throw parseErr;
+  }
   const messageId = data.messageId || "BREVO_SENT";
   return {
     success: true,
@@ -347,6 +359,7 @@ export function createProcessPendingNotifications({
               claimToken: null,
               claimedAt: null,
               leaseExpiresAt: null,
+              providerIdempotencyKey: job.providerIdempotencyKey || job.idempotencyKey,
               lastError: "Worker lease expired on final attempt",
             },
           },
@@ -436,13 +449,15 @@ export function createProcessPendingNotifications({
           timeZone: process.env.EMAIL_TIMEZONE || "Asia/Kolkata",
         });
 
+        const providerIdempotencyKey =
+          claimed.providerIdempotencyKey || claimed.idempotencyKey;
         const sendResult = await sendViaBrevoFn({
           toEmail: verifiedEmail,
           toName: verifiedName,
           subject: emailContent.subject,
           htmlContent: emailContent.htmlContent,
           textContent: emailContent.textContent,
-          idempotencyKey: claimed.idempotencyKey,
+          idempotencyKey: providerIdempotencyKey,
         });
 
         if (sendResult?.skipped) {
@@ -463,21 +478,44 @@ export function createProcessPendingNotifications({
             recipientName: verifiedName,
             recipientVerified,
             providerMessageId: sendResult.messageId || "BREVO_SENT",
+            providerIdempotencyKey,
             sentAt: new Date(),
             lastError: null,
           });
           if (finalized) succeeded++;
         }
       } catch (sendErr) {
-        const nextAttempt = claimed.attemptCount;
-        const backoffMinutes = nextAttempt === 1 ? 1 : nextAttempt === 2 ? 5 : 15;
+        const providerIdempotencyKey =
+          claimed.providerIdempotencyKey || claimed.idempotencyKey;
+        const isAmbiguous = Boolean(
+          sendErr?.isAmbiguousDelivery ||
+            sendErr?.name === "AbortError" ||
+            sendErr?.name === "TimeoutError" ||
+            Number(sendErr?.statusCode) >= 500 ||
+            Number(sendErr?.status) >= 500
+        );
 
-        const finalized = await finalizeClaimedJob({
-          status: "failed",
-          nextRetryAt: new Date(Date.now() + backoffMinutes * 60_000),
-          lastError: sendErr.message || "Failed to dispatch email via Brevo",
-        });
-        if (finalized) failed++;
+        if (isAmbiguous) {
+          // P1-11: Ambiguous POST outcome (network/timeout/5xx) must NOT blindly switch
+          // back to plain "failed" or lose its idempotency key.
+          const finalized = await finalizeClaimedJob({
+            status: "delivery_uncertain",
+            providerIdempotencyKey,
+            nextRetryAt: null,
+            lastError: sendErr.message || "Brevo delivery outcome uncertain",
+          });
+          if (finalized) failed++;
+        } else {
+          const nextAttempt = claimed.attemptCount;
+          const backoffMinutes = nextAttempt === 1 ? 1 : nextAttempt === 2 ? 5 : 15;
+
+          const finalized = await finalizeClaimedJob({
+            status: "failed",
+            nextRetryAt: new Date(Date.now() + backoffMinutes * 60_000),
+            lastError: sendErr.message || "Failed to dispatch email via Brevo",
+          });
+          if (finalized) failed++;
+        }
       }
 
       // Small pacing delay to respect Brevo free-tier rate limits during batches

@@ -6,9 +6,11 @@ import dotenv from "dotenv";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Explicitly load backend/.env, then services/interview/.env quietly
-dotenv.config({ path: path.resolve(__dirname, "../../.env"), quiet: true });
-dotenv.config({ path: path.resolve(__dirname, ".env"), override: true, quiet: true });
+// Load local dev .env files only outside production and never override container/process env vars
+if (process.env.NODE_ENV !== "production") {
+  dotenv.config({ path: path.resolve(__dirname, "../../.env"), quiet: true });
+  dotenv.config({ path: path.resolve(__dirname, ".env"), quiet: true });
+}
 
 import express from "express";
 import http from "http";

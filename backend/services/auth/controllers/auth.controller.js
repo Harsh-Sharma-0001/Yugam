@@ -886,7 +886,7 @@ export const refundFeatureCoins = async (req, res) => {
         refunded: FEATURE_COIN_COSTS[req.body?.action] || 0,
       });
     }
-    console.error("refundFeatureCoins error:", error);
+    logger.error("refundFeatureCoins failed", { message: error?.message, code: error?.code });
     return sendSanitizedError(res, error, "Failed to refund feature coins.");
   }
 };

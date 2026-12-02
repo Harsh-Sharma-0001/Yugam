@@ -4,7 +4,6 @@ import crypto from "crypto";
 import express from "express";
 import proxy from "express-http-proxy";
 import cors from "cors";
-import morgan from "morgan";
 import cookieParser from "cookie-parser";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import { getCurrentUser } from "./controllers/user.controller.js";
@@ -109,12 +108,38 @@ app.post(
 
 app.use(express.json());
 
+const normalizeAllowedOrigin = (rawOrigin) => {
+    if (!rawOrigin) return undefined;
+    try {
+        return new URL(String(rawOrigin).trim()).origin;
+    } catch {
+        return String(rawOrigin).trim();
+    }
+};
+
+const allowedFrontendOrigin = normalizeAllowedOrigin(process.env.FRONTEND_URL);
+
 app.use(cors({
-    origin: process.env.FRONTEND_URL,
+    origin: allowedFrontendOrigin,
     credentials: true,
 }));
 
-app.use(morgan("dev"));
+// Never log raw query strings (?token=..., ?code=..., etc.) in HTTP access logs
+app.use((req, res, next) => {
+    const startMs = Date.now();
+    res.on("finish", () => {
+        const durationMs = Date.now() - startMs;
+        if (process.env.NODE_ENV !== "test") {
+            logger.info("http_request", {
+                method: req.method,
+                path: req.path,
+                statusCode: res.statusCode,
+                durationMs,
+            });
+        }
+    });
+    next();
+});
 app.use(cookieParser());
 app.use(createCsrfOriginMiddleware());
 

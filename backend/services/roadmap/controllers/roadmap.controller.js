@@ -10,6 +10,7 @@ import { validateResourceUrl } from "../utils/urlValidator.js";
 import { createLogger } from "../../../shared/logger.js";
 import {
     executeTwoPhaseRefund,
+    resolveFencedLateCompletion,
     reconcileStaleReservations,
 } from "../../../shared/utils/coinReservationHelper.js";
 
@@ -350,48 +351,24 @@ export function createGenerateRoadmapHandler({
                     );
 
                     if (!completedDoc) {
-                        const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
-                        console.error("[ReconciliationAlert] Roadmap late completion blocked by fencing token:", {
-                            reservationId,
-                            userId: String(userId),
-                            expectedFencingToken: fencingToken,
-                            currentStatus: latestResv?.status,
-                            currentFencingToken: latestResv?.fencingToken,
-                        });
-                        // Prevent catch block from issuing a second refund
                         deductedCoins = false;
-                        try {
-                            coinRes = await deductCoinsFn({
-                                userId,
-                                action: "ROADMAP_GENERATE",
-                                reservationId: `${reservationId}:reclaim-${latestResv?.fencingToken ?? fencingToken + 1}`,
-                                sessionId,
-                            });
-                            responseSnapshot.interviewCoin = coinRes?.interviewCoin;
-                            await CoinReservationModel.updateOne(
-                                { reservationId },
-                                {
-                                    $set: {
-                                        status: "completed",
-                                        resourceId: String(roadmap?._id || ""),
-                                        responseSnapshot,
-                                        fencingToken: Number(latestResv?.fencingToken ?? fencingToken) + 1,
-                                    },
-                                }
-                            ).catch(() => {});
-                        } catch (reclaimErr) {
-                            if (reclaimErr?.status === 402) {
-                                return res.status(402).json({
-                                    success: false,
-                                    message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
-                                    interviewCoin: reclaimErr.data?.interviewCoin,
-                                    required: reclaimErr.data?.required || 20,
-                                });
-                            }
-                            return res.status(409).json({
-                                success: false,
-                                message: "Reservation lease expired and was already refunded. Please retry.",
-                            });
+                        const reclaim = await resolveFencedLateCompletion({
+                            CoinReservationModel,
+                            reservationId,
+                            userId,
+                            action: "ROADMAP_GENERATE",
+                            sessionId,
+                            resourceId: roadmap?._id,
+                            responseSnapshot,
+                            fencingToken,
+                            deductCoinsFn,
+                            requiredCoins: 20,
+                        });
+                        if (!reclaim.recovered) {
+                            return res.status(reclaim.statusCode).json(reclaim.body);
+                        }
+                        if (reclaim.coinRes?.interviewCoin !== undefined) {
+                            responseSnapshot.interviewCoin = reclaim.coinRes.interviewCoin;
                         }
                     }
                 } else {

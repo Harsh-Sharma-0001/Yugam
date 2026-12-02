@@ -143,7 +143,7 @@ describe("1. Request-Level Idempotency, Persistent Reservations & Cache Separati
         deductCount++;
         return { success: true, interviewCoin: 130 };
       },
-      refundCoinsFn: async () => ({ interviewCoin: 150 }),
+      refundCoinsFn: async () => ({ ok: true, success: true, interviewCoin: 150 }),
       redisClient: {
         get: async () => null,
         set: async () => "OK",
@@ -229,7 +229,7 @@ describe("1. Request-Level Idempotency, Persistent Reservations & Cache Separati
       },
       refundCoinsFn: async () => {
         refundCount++;
-        return { interviewCoin: 150 };
+        return { ok: true, success: true, interviewCoin: 150 };
       },
       redisClient: {
         get: async () => null, // Cold cache miss
@@ -287,7 +287,7 @@ describe("1. Request-Level Idempotency, Persistent Reservations & Cache Separati
       },
       refundCoinsFn: async ({ reservationId }) => {
         refundedIds.push(reservationId);
-        return { interviewCoin: 150 };
+        return { ok: true, success: true, interviewCoin: 150 };
       },
     });
 
@@ -349,7 +349,7 @@ describe("1. Request-Level Idempotency, Persistent Reservations & Cache Separati
       CoinReservationModel: createInMemoryReservationModel(),
       ResumeModel,
       deductCoinsFn: async () => ({ interviewCoin: 140 }),
-      refundCoinsFn: async () => ({ interviewCoin: 150 }),
+      refundCoinsFn: async () => ({ ok: true, success: true, interviewCoin: 150 }),
       extractTextFn: async () => "Extracted resume text",
       resumeAgentFn: async () => ({ name: "Harsh", skills: ["React", "Node.js"], suggestedRole: "Full Stack" }),
       redisClient: mockRedis,

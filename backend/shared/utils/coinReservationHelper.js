@@ -1,23 +1,32 @@
 export const REFUND_LEASE_MS = 2 * 60 * 1000;
-export const MAX_REFUND_ATTEMPTS = 10;
+export const BASE_REFUND_BACKOFF_MS = 60 * 1000;
+export const MAX_REFUND_BACKOFF_MS = 60 * 60 * 1000;
+
+export function computeRefundRetryAt(attempts = 1, nowMs = Date.now()) {
+  const backoff = Math.min(
+    MAX_REFUND_BACKOFF_MS,
+    BASE_REFUND_BACKOFF_MS * Math.pow(2, Math.max(0, Number(attempts) - 1))
+  );
+  return new Date(nowMs + backoff);
+}
 
 /**
- * Validates that a refundCoins response represents an authoritative success.
- * Treats null, non-objects, `{ ok: false }`, and `{ success: false }` as failures.
+ * Validates that a refundCoins response represents an authoritative HTTP 200 success.
+ * Rejects null, empty objects `{}`, `{ message: ... }`, `{ ok: false }`, and `{ success: false }`.
  */
 export function isRefundConfirmed(refundRes) {
   return Boolean(
     refundRes &&
       typeof refundRes === "object" &&
-      refundRes.ok !== false &&
-      refundRes.success !== false
+      refundRes.ok === true &&
+      refundRes.success === true
   );
 }
 
 /**
  * Executes a durable two-phase refund transition (`reserved -> refund_pending -> refunded`).
- * Leaves status as `"refund_pending"` whenever Auth Service is unreachable or returns an error
- * so background reconciliation retries safely until Auth confirms the idempotent refund.
+ * Leaves status as `"refund_pending"` with exponential backoff whenever Auth Service is unreachable
+ * or returns an error, so background reconciliation never abandons unrefunded student coins.
  */
 export async function executeTwoPhaseRefund({
   CoinReservationModel,
@@ -31,12 +40,16 @@ export async function executeTwoPhaseRefund({
   const refundLeaseExpiresAt = new Date(Date.now() + REFUND_LEASE_MS);
   const hasAtomic = typeof CoinReservationModel.findOneAndUpdate === "function";
 
-  let claimed = null;
+  let attempts = 1;
   if (hasAtomic) {
-    claimed = await CoinReservationModel.findOneAndUpdate(
+    const claimed = await CoinReservationModel.findOneAndUpdate(
       { reservationId, status: "reserved", fencingToken },
       {
-        $set: { status: "refund_pending", refundLeaseExpiresAt },
+        $set: {
+          status: "refund_pending",
+          refundLeaseExpiresAt,
+          nextRefundRetryAt: null,
+        },
         $inc: { fencingToken: 1, refundAttempts: 1 },
       },
       { returnDocument: "after" }
@@ -49,9 +62,9 @@ export async function executeTwoPhaseRefund({
       if (!existing) {
         return { status: "unknown", refundedBalance: undefined };
       }
-      // Existing refund_pending already queued for reconciler retry
       return { status: existing.status, refundedBalance: undefined };
     }
+    attempts = Number(claimed.refundAttempts || 1);
   } else {
     const updateRes = await CoinReservationModel.updateOne(
       { reservationId, status: "reserved" },
@@ -59,6 +72,7 @@ export async function executeTwoPhaseRefund({
         $set: {
           status: "refund_pending",
           refundLeaseExpiresAt,
+          nextRefundRetryAt: null,
           fencingToken: Number(fencingToken) + 1,
           refundAttempts: 1,
         },
@@ -79,16 +93,148 @@ export async function executeTwoPhaseRefund({
   if (isRefundConfirmed(refundRes)) {
     await CoinReservationModel.updateOne(
       { reservationId, status: "refund_pending" },
-      { $set: { status: "refunded", refundLeaseExpiresAt: null } }
+      { $set: { status: "refunded", refundLeaseExpiresAt: null, nextRefundRetryAt: null } }
     ).catch(() => {});
     return { status: "refunded", refundedBalance: refundRes?.interviewCoin };
   }
+
+  // Keep status as `"refund_pending"` and schedule exponential backoff retry
+  await CoinReservationModel.updateOne(
+    { reservationId, status: "refund_pending" },
+    {
+      $set: {
+        refundLeaseExpiresAt: null,
+        nextRefundRetryAt: computeRefundRetryAt(attempts),
+      },
+    }
+  ).catch(() => {});
 
   return { status: "refund_pending", refundedBalance: undefined };
 }
 
 /**
- * Reconciles stale `"reserved"` reservations and retries unfinished `"refund_pending"` refunds.
+ * Resolves a fenced late completion (`reserved` lease superseded before handler finished).
+ * - If status is `"refund_pending"`, atomically cancels the pending refund back to `"completed"`
+ *   to avoid double-charging the user while a refund is in flight.
+ * - Only re-debits if the reservation was already `"refunded"`.
+ */
+export async function resolveFencedLateCompletion({
+  CoinReservationModel,
+  reservationId,
+  userId,
+  action,
+  sessionId,
+  resourceId,
+  responseSnapshot,
+  fencingToken,
+  deductCoinsFn,
+  requiredCoins = 10,
+}) {
+  let latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
+  console.error("[ReconciliationAlert] Late completion blocked by fencing token:", {
+    action,
+    expectedFencingToken: fencingToken,
+    currentStatus: latestResv?.status,
+    currentFencingToken: latestResv?.fencingToken,
+  });
+
+  if (latestResv?.status === "refund_pending") {
+    const cancelled = await CoinReservationModel.findOneAndUpdate(
+      {
+        reservationId,
+        status: "refund_pending",
+        fencingToken: Number(latestResv.fencingToken),
+      },
+      {
+        $set: {
+          status: "completed",
+          resourceId: String(resourceId || ""),
+          responseSnapshot,
+          refundLeaseExpiresAt: null,
+          nextRefundRetryAt: null,
+        },
+        $inc: { fencingToken: 1 },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (cancelled) {
+      return { recovered: true, mode: "cancelled_refund_pending", coinRes: null };
+    }
+
+    // Re-read in case background reconciler finalized refund concurrently
+    latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
+  }
+
+  if (latestResv?.status === "completed") {
+    return {
+      recovered: false,
+      statusCode: 409,
+      body: {
+        success: false,
+        message: "Reservation was already finalized.",
+      },
+    };
+  }
+
+  if (latestResv?.status !== "refunded") {
+    return {
+      recovered: false,
+      statusCode: 409,
+      body: {
+        success: false,
+        message: "Reservation lease expired or is no longer active. Please retry.",
+      },
+    };
+  }
+
+  try {
+    const coinRes = await deductCoinsFn({
+      userId,
+      action,
+      reservationId: `${reservationId}:reclaim-${latestResv.fencingToken ?? Number(fencingToken) + 1}`,
+      sessionId,
+    });
+    const finalSnapshot = { ...responseSnapshot, interviewCoin: coinRes?.interviewCoin };
+    await CoinReservationModel.updateOne(
+      { reservationId },
+      {
+        $set: {
+          status: "completed",
+          resourceId: String(resourceId || ""),
+          responseSnapshot: finalSnapshot,
+          fencingToken: Number(latestResv.fencingToken ?? fencingToken) + 1,
+        },
+      }
+    ).catch(() => {});
+    return { recovered: true, mode: "reclaimed", coinRes };
+  } catch (reclaimErr) {
+    if (reclaimErr?.status === 402) {
+      return {
+        recovered: false,
+        statusCode: 402,
+        body: {
+          success: false,
+          message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
+          interviewCoin: reclaimErr.data?.interviewCoin,
+          required: reclaimErr.data?.required || requiredCoins,
+        },
+      };
+    }
+    return {
+      recovered: false,
+      statusCode: 409,
+      body: {
+        success: false,
+        message: "Reservation lease expired and was already refunded. Please retry.",
+      },
+    };
+  }
+}
+
+/**
+ * Reconciles stale `"reserved"` reservations and retries ALL unfinished `"refund_pending"` refunds
+ * indefinitely with exponential backoff (never abandoning unrefunded student coins).
  */
 export async function reconcileStaleReservations({
   CoinReservationModel,
@@ -122,11 +268,21 @@ export async function reconcileStaleReservations({
     ? {
         feature,
         status: "refund_pending",
-        refundAttempts: { $lt: MAX_REFUND_ATTEMPTS },
-        $or: [
-          { refundLeaseExpiresAt: { $lte: now } },
-          { refundLeaseExpiresAt: null },
-          { refundLeaseExpiresAt: { $exists: false } },
+        $and: [
+          {
+            $or: [
+              { refundLeaseExpiresAt: { $lte: now } },
+              { refundLeaseExpiresAt: null },
+              { refundLeaseExpiresAt: { $exists: false } },
+            ],
+          },
+          {
+            $or: [
+              { nextRefundRetryAt: { $lte: now } },
+              { nextRefundRetryAt: null },
+              { nextRefundRetryAt: { $exists: false } },
+            ],
+          },
         ],
       }
     : {
@@ -183,13 +339,14 @@ export async function reconcileStaleReservations({
         const claimed = await CoinReservationModel.findOneAndUpdate(
           { _id: resv._id, status: "reserved", fencingToken: expectedToken },
           {
-            $set: { status: "refund_pending", refundLeaseExpiresAt },
+            $set: { status: "refund_pending", refundLeaseExpiresAt, nextRefundRetryAt: null },
             $inc: { fencingToken: 1, refundAttempts: 1 },
           },
           { returnDocument: "after" }
         );
         if (!claimed) continue;
 
+        const attempts = Number(claimed.refundAttempts || 1);
         const refundRes = await refundCoinsFn({
           userId: resv.userId,
           action,
@@ -198,9 +355,19 @@ export async function reconcileStaleReservations({
         if (isRefundConfirmed(refundRes)) {
           await CoinReservationModel.updateOne(
             { _id: resv._id, status: "refund_pending" },
-            { $set: { status: "refunded", refundLeaseExpiresAt: null } }
+            { $set: { status: "refunded", refundLeaseExpiresAt: null, nextRefundRetryAt: null } }
           );
           refunded++;
+        } else {
+          await CoinReservationModel.updateOne(
+            { _id: resv._id, status: "refund_pending" },
+            {
+              $set: {
+                refundLeaseExpiresAt: null,
+                nextRefundRetryAt: computeRefundRetryAt(attempts),
+              },
+            }
+          );
         }
       } else {
         await CoinReservationModel.updateOne(
@@ -209,6 +376,7 @@ export async function reconcileStaleReservations({
             $set: {
               status: "refund_pending",
               refundLeaseExpiresAt,
+              nextRefundRetryAt: null,
               fencingToken: expectedToken + 1,
               refundAttempts: 1,
             },
@@ -222,9 +390,19 @@ export async function reconcileStaleReservations({
         if (isRefundConfirmed(refundRes)) {
           await CoinReservationModel.updateOne(
             { _id: resv._id, status: "refund_pending" },
-            { $set: { status: "refunded", refundLeaseExpiresAt: null } }
+            { $set: { status: "refunded", refundLeaseExpiresAt: null, nextRefundRetryAt: null } }
           );
           refunded++;
+        } else {
+          await CoinReservationModel.updateOne(
+            { _id: resv._id, status: "refund_pending" },
+            {
+              $set: {
+                refundLeaseExpiresAt: null,
+                nextRefundRetryAt: computeRefundRetryAt(1),
+              },
+            }
+          );
         }
       }
     } catch (err) {
@@ -232,17 +410,17 @@ export async function reconcileStaleReservations({
     }
   }
 
-  // Pass B: Retry unfinished `"refund_pending"` records once their refund lease expires
+  // Pass B: Unbounded retry for unfinished `"refund_pending"` records with exponential backoff
   for (const resv of staleRefundPending || []) {
     try {
       if (resv.refundLeaseExpiresAt && new Date(resv.refundLeaseExpiresAt) > now) {
         continue;
       }
-      const attempts = Number(resv.refundAttempts || 0);
-      if (attempts >= MAX_REFUND_ATTEMPTS) {
+      if (resv.nextRefundRetryAt && new Date(resv.nextRefundRetryAt) > now) {
         continue;
       }
 
+      const attempts = Number(resv.refundAttempts || 0);
       const expectedToken = Number(resv.fencingToken ?? 1);
       const nextLease = new Date(Date.now() + REFUND_LEASE_MS);
       let nextAttemptCount = attempts + 1;
@@ -253,10 +431,9 @@ export async function reconcileStaleReservations({
             _id: resv._id,
             status: "refund_pending",
             fencingToken: expectedToken,
-            refundAttempts: { $lt: MAX_REFUND_ATTEMPTS },
           },
           {
-            $set: { refundLeaseExpiresAt: nextLease },
+            $set: { refundLeaseExpiresAt: nextLease, nextRefundRetryAt: null },
             $inc: { refundAttempts: 1 },
           },
           { returnDocument: "after" }
@@ -266,7 +443,7 @@ export async function reconcileStaleReservations({
       } else {
         const resUpd = await CoinReservationModel.updateOne(
           { _id: resv._id, status: "refund_pending" },
-          { $set: { refundLeaseExpiresAt: nextLease, refundAttempts: nextAttemptCount } }
+          { $set: { refundLeaseExpiresAt: nextLease, nextRefundRetryAt: null, refundAttempts: nextAttemptCount } }
         );
         if (resUpd && resUpd.matchedCount === 0) continue;
       }
@@ -280,13 +457,18 @@ export async function reconcileStaleReservations({
       if (isRefundConfirmed(refundRes)) {
         await CoinReservationModel.updateOne(
           { _id: resv._id, status: "refund_pending" },
-          { $set: { status: "refunded", refundLeaseExpiresAt: null } }
+          { $set: { status: "refunded", refundLeaseExpiresAt: null, nextRefundRetryAt: null } }
         );
         refunded++;
-      } else if (nextAttemptCount >= MAX_REFUND_ATTEMPTS) {
+      } else {
         await CoinReservationModel.updateOne(
           { _id: resv._id, status: "refund_pending" },
-          { $set: { status: "failed" } }
+          {
+            $set: {
+              refundLeaseExpiresAt: null,
+              nextRefundRetryAt: computeRefundRetryAt(nextAttemptCount),
+            },
+          }
         );
       }
     } catch (err) {
