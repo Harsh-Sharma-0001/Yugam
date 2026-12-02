@@ -456,7 +456,7 @@ describe("2. Atomic Code Execution Lua Rate Limiter & Timeouts (Issues 07 & 09)"
 });
 
 describe("3. Email Worker Lease Recovery, Skipped Status & Recipient Verification (Issues 16-19)", () => {
-  test("Abandoned 'sending' jobs with expired leaseExpiresAt are reclaimed; disabled Brevo marks 'skipped'", async () => {
+  test("Abandoned 'sending' jobs with expired leaseExpiresAt are reclaimed; disabled SMTP marks 'skipped'", async () => {
     const expiredLease = new Date(Date.now() - 60_000);
     const job = {
       _id: "email-job-1",
@@ -502,9 +502,9 @@ describe("3. Email Worker Lease Recovery, Skipped Status & Recipient Verificatio
 
     const worker = createProcessPendingNotifications({
       EmailNotificationModel: MockEmailModel,
-      sendViaBrevoFn: async () => ({
+      sendEmailFn: async () => ({
         success: true,
-        messageId: "MOCK_DISPATCH_BREVO_DISABLED",
+        messageId: "MOCK_DISPATCH_SMTP_SKIPPED",
         skipped: true,
       }),
     });
@@ -531,7 +531,7 @@ describe("3. Email Worker Lease Recovery, Skipped Status & Recipient Verificatio
       },
     };
 
-    let brevoCalled = false;
+    let smtpCalled = false;
     const enqueue = createEnqueueInterviewNotifications({
       EmailNotificationModel: MockEmailModel,
       fetchAuthStudentsFn: async () => ({ ok: false, students: [] }), // Auth service unavailable
@@ -557,7 +557,7 @@ describe("3. Email Worker Lease Recovery, Skipped Status & Recipient Verificatio
     assert.equal(storedJobs.length, 1);
     assert.equal(storedJobs[0].recipientVerified, false);
     assert.equal(storedJobs[0].recipientEmail, "", "Must NOT store or trust unverified schedule.studentEmail");
-    assert.equal(brevoCalled, false);
+    assert.equal(smtpCalled, false);
 
     // Outbox DB write error must throw rather than being silently swallowed (Issue 18)
     const failingEnqueue = createEnqueueInterviewNotifications({

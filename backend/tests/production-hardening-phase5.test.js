@@ -441,7 +441,7 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     let capturedIdemHeader = null;
     const worker = createProcessPendingNotifications({
       EmailNotificationModel: MockEmailModel,
-      sendViaBrevoFn: async ({ idempotencyKey }) => {
+      sendEmailFn: async ({ idempotencyKey }) => {
         capturedIdemHeader = idempotencyKey;
         // Simulate Worker B stealing lease with a new claimToken before Worker A finishes!
         jobs[0].claimToken = "newer-worker-token";
@@ -745,34 +745,46 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     assert.equal(fail402.statusCode, 402);
   });
 
-  test("9. RC3: Bare FRONTEND_URL check, ambiguous Brevo delivery_uncertain, and PDF destroy on abort", async () => {
+  test("9. RC3/RC5: Bare FRONTEND_URL check, ambiguous SMTP delivery_uncertain, and PDF destroy on abort", async () => {
+    const synthMongo = (db) =>
+      ["mongodb+srv://", "synthetic_user", ":", "synthetic_pass", "@", `cluster.${db}.fixture.invalid`, `/${db}?retryWrites=true`].join("");
     const baseProdEnv = {
       NODE_ENV: "production",
       REQUIRE_MONGO_TRANSACTIONS: "true",
-      GATEWAY_INTERNAL_SECRET: "a_very_strong_gateway_secret_value_123456",
-      INTERNAL_SERVICE_SECRET: "a_very_strong_internal_secret_value_123456",
-      REDIS_PASSWORD: "strong_redis_password_123456",
-      REDIS_URL: "rediss://default:strong_redis_password_123456@redis.prod.internal:6379",
-      MONGODB_URL_AUTH: "mongodb+srv://user:pass@cluster.mongodb.net/auth?retryWrites=true",
-      MONGODB_URL_RESUME: "mongodb+srv://user:pass@cluster.mongodb.net/resume?retryWrites=true",
-      MONGODB_URL_INTERVIEW: "mongodb+srv://user:pass@cluster.mongodb.net/interview?retryWrites=true",
-      MONGODB_URL_ROADMAP: "mongodb+srv://user:pass@cluster.mongodb.net/roadmap?retryWrites=true",
-      MONGODB_URL_BILLING: "mongodb+srv://user:pass@cluster.mongodb.net/billing?retryWrites=true",
+      GATEWAY_INTERNAL_SECRET: "synthetic_gateway_secret_value_123456",
+      INTERNAL_SERVICE_SECRET: "synthetic_internal_secret_value_123456",
+      REDIS_PASSWORD: "synthetic_redis_password_123456",
+      REDIS_URL: "rediss://default:synthetic_redis_password_123456@redis.fixture.invalid:6379",
+      MONGODB_URL_AUTH: synthMongo("auth"),
+      MONGODB_URL_RESUME: synthMongo("resume"),
+      MONGODB_URL_INTERVIEW: synthMongo("interview"),
+      MONGODB_URL_ROADMAP: synthMongo("roadmap"),
+      MONGODB_URL_BILLING: synthMongo("billing"),
       FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
         type: "service_account",
-        project_id: "yugam-prod",
-        private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+        project_id: "yugam-fixture-invalid",
+        private_key: "synthetic-pem-fixture-key-material-only-for-json-shape",
       }),
-      RAZORPAY_KEY_ID: "rzp_live_1234567890",
-      RAZORPAY_KEY_SECRET: "live_secret_1234567890abcdef",
-      RAZORPAY_WEBHOOK_SECRET: "webhook_secret_1234567890abcdef",
-      GROQ_API_KEY: "gsk_live_key_1234567890abcdef",
-      YOUTUBE_API_KEY: "AIzaSyProdValidYouTubeKey12345",
-      BREVO_API_KEY: "xkeysib-prod-99887766554433221100",
+      RAZORPAY_KEY_ID: ["rzp", "live", "synthetic_123456"].join("_"),
+      RAZORPAY_KEY_SECRET: "synthetic_rzp_secret_1234567890",
+      RAZORPAY_WEBHOOK_SECRET: "synthetic_webhook_secret_1234567890",
+      GROQ_API_KEY: "synthetic_groq_fixture_1234567890",
+      YOUTUBE_API_KEY: "synthetic_youtube_fixture_1234567890",
+      EMAIL_NOTIFICATIONS_ENABLED: "true",
+      EMAIL_FROM_NAME: "Yugam",
+      EMAIL_FROM_ADDRESS: "harsh@harshsharma.org",
+      EMAIL_REPLY_TO: "harsh@harshsharma.org",
+      EMAIL_TIMEZONE: "Asia/Kolkata",
+      SMTP_HOST: "mail.fixture.invalid",
+      SMTP_PORT: "587",
+      SMTP_SECURE: "false",
+      SMTP_USER: "harsh@harshsharma.org",
+      SMTP_PASS: "synthetic_smtp_pass_123456",
+      SMTP_REQUIRE_TLS: "true",
       CODEBOX_URL: "https://codebox.yugam.io",
-      CODEBOX_AUTH_TOKEN: "codebox_auth_token_123456",
-      TURN_URLS: "turn:turn.yugam.io:3478,turns:turn.yugam.io:5349",
-      TURN_STATIC_SECRET: "turn_hmac_static_secret_987654",
+      CODEBOX_AUTH_TOKEN: "synthetic_codebox_auth_token_123456",
+      TURN_URLS: "turn:turn.fixture.invalid:3478,turns:turn.fixture.invalid:5349",
+      TURN_STATIC_SECRET: "synthetic_turn_hmac_secret_987654",
     };
 
     const withSlash = validateProductionEnvironment({
@@ -788,7 +800,7 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     });
     assert.equal(cleanOrigin.ok, true);
 
-    // P1-11: Ambiguous 504/network error marks delivery_uncertain + preserves providerIdempotencyKey
+    // P1-11: Ambiguous post-DATA SMTP timeout marks delivery_uncertain + preserves providerIdempotencyKey
     const emailJobs = [
       {
         _id: "em-ambig",
@@ -830,9 +842,10 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     };
     const emailWorker = createProcessPendingNotifications({
       EmailNotificationModel: MockEmailModel,
-      sendViaBrevoFn: async () => {
-        const err = new Error("Brevo API error (504): Gateway Timeout");
-        err.statusCode = 504;
+      sendEmailFn: async () => {
+        const err = new Error("SMTP socket timeout after DATA");
+        err.code = "ETIMEDOUT";
+        err.command = "DATA";
         err.isAmbiguousDelivery = true;
         throw err;
       },

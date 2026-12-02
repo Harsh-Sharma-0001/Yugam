@@ -151,11 +151,20 @@ services:
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET:?}
       - EMAIL_NOTIFICATIONS_ENABLED=${EMAIL_NOTIFICATIONS_ENABLED:-true}
-      - BREVO_API_KEY=${BREVO_API_KEY:-}
-      - EMAIL_FROM_ADDRESS=${EMAIL_FROM_ADDRESS:-notifications@yugam.io}
       - EMAIL_FROM_NAME=${EMAIL_FROM_NAME:-Yugam}
-      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      - EMAIL_FROM_ADDRESS=${EMAIL_FROM_ADDRESS:-harsh@harshsharma.org}
+      - EMAIL_REPLY_TO=${EMAIL_REPLY_TO:-harsh@harshsharma.org}
       - EMAIL_TIMEZONE=${EMAIL_TIMEZONE:-Asia/Kolkata}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-}
+      - SMTP_SECURE=${SMTP_SECURE:-}
+      - SMTP_USER=${SMTP_USER:-harsh@harshsharma.org}
+      - SMTP_PASS=${SMTP_PASS:-}
+      - SMTP_REQUIRE_TLS=${SMTP_REQUIRE_TLS:-true}
+      - SMTP_CONNECTION_TIMEOUT_MS=${SMTP_CONNECTION_TIMEOUT_MS:-10000}
+      - SMTP_GREETING_TIMEOUT_MS=${SMTP_GREETING_TIMEOUT_MS:-10000}
+      - SMTP_SOCKET_TIMEOUT_MS=${SMTP_SOCKET_TIMEOUT_MS:-30000}
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8003/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s

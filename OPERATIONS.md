@@ -11,12 +11,12 @@ This runbook documents Yugam's production deployment topology, release verificat
 | **API Gateway** (`backend/gateway`) | `8000` (External HTTP / WebSocket upgrade) | Auth session check (`session:*`, `user:suspended:*`), security headers, atomic Redis rate limiting, request ID correlation (`X-Request-Id`), HTTP proxy to services, `/live-socket` WebSocket proxy, `/health/live` & `/health/ready` |
 | **Auth Service** (`backend/services/auth`) | `8001` (Internal Docker network) | Firebase ID token verification, institutional RBAC & suspension enforcement, ACID coin ledger (`CoinTransaction`) with MongoDB transactions, session revocation Pub/Sub (`auth:session-revoked`) |
 | **Resume Service** (`backend/services/resume`) | `8002` (Internal) | PDF magic-byte & size validation, structured AI resume analysis (Groq + timeout), fenced `CoinReservation` + `Idempotency-Key` support, stale reservation reconciler |
-| **Interview Service** (`backend/services/interview`) | `8003` (Internal + WebSocket behind Gateway) | AI & Live interviews, Socket.IO rooms with `@socket.io/redis-adapter` for horizontal multi-replica scaling, ephemeral HMAC TURN credentials (`/api/interview/live/:liveId/ice-servers`), Codebox execution proxy, CWE-1236 export sanitizer, Brevo `EmailNotification` outbox worker |
+| **Interview Service** (`backend/services/interview`) | `8003` (Internal + WebSocket behind Gateway) | AI & Live interviews, Socket.IO rooms with `@socket.io/redis-adapter` for horizontal multi-replica scaling, ephemeral HMAC TURN credentials (`/api/interview/live/:liveId/ice-servers`), Codebox execution proxy, CWE-1236 export sanitizer, authenticated Domain SMTP `EmailNotification` outbox worker |
 | **Roadmap Service** (`backend/services/roadmap`) | `8004` (Internal) | LangGraph roadmap synthesis, YouTube Data API enrichment, fenced `CoinReservation` + `Idempotency-Key` support, stale reservation reconciler |
 | **Billing Service** (`backend/services/billing`) | `8005` (Internal) | Razorpay order creation, HMAC signature + server-side `payments.fetch()` capture verification, signed webhooks (`/api/billing/webhook`), idempotent Auth coin crediting, pending order reconcilers |
 | **Redis 7** (`redis:7-alpine`) | `6379` (Internal, `--requirepass`, AOF persistence) | Session store, rate limiter, Socket.IO Redis adapter pub/sub, workspace flush sequence & lock keys (`workspace:flush:*`), suspension & revocation propagation |
 | **MongoDB Atlas (Replica Set)** | Managed (`mongodb+srv://`) | Required for multi-document ACID transactions (`REQUIRE_MONGO_TRANSACTIONS=true`) across `CoinTransaction`, `Billing`, `ScheduledInterview` + `EmailNotification` transactional outbox |
-| **External Dependencies** | Outbound HTTPS / TURN | Groq API, Brevo API (`https://api.brevo.com/v3/smtp/email`), Razorpay API, YouTube Data API v3, remote Codebox Sandbox (`CODEBOX_URL`), Coturn (`TURN_URLS`) |
+| **External Dependencies** | Outbound HTTPS / SMTPS / TURN | Groq API, Northwest Registered Agent Domain SMTP (`SMTP_HOST` / `465` or `587`), Razorpay API, YouTube Data API v3, remote Codebox Sandbox (`CODEBOX_URL`), Coturn (`TURN_URLS`) |
 
 ---
 
@@ -86,17 +86,18 @@ Run all checks from the repository root before promoting a build to production:
 - Unverified students (`recipientVerified: false`) are deferred safely until Auth Service verification succeeds.
 
 **Recovery Steps:**
-1. Check `backend` interview service logs for `[EmailService] Skipped` (`EMAIL_NOTIFICATIONS_ENABLED !== "true"` or missing `BREVO_API_KEY`) or `[EmailService] Delivery failed with HTTP <status>`.
-2. Confirm `BREVO_API_KEY` quota/sender domain verification (`EMAIL_FROM_ADDRESS`) in Brevo dashboard.
+1. Check `backend` interview service logs for `[EmailService] Skipped` (`EMAIL_NOTIFICATIONS_ENABLED !== "true"` or incomplete `SMTP_*` env) or `SMTP delivery failed` (`EAUTH`, `ETIMEDOUT`, `SMTP_RECIPIENT_REJECTED`).
+2. Run opt-in SMTP connectivity/TLS verification without dispatching unsolicited mail (`npm run verify:smtp --prefix backend`), or send one authorized check (`npm run verify:smtp --prefix backend -- --send-to <authorized-test-email>`). Confirm `EMAIL_FROM_ADDRESS=harsh@harshsharma.org`, `EMAIL_REPLY_TO=harsh@harshsharma.org`, `SMTP_USER=harsh@harshsharma.org`, and manually verify SPF/DKIM/DMARC records plus inbound replies in your Northwest Registered Agent mailbox.
 3. Inspect stuck records in MongoDB (`emailnotifications` collection):
-   - `status: "failed"` (`attemptCount >= 3`): once the root cause (e.g., expired API key or domain SPF/DKIM issue) is fixed, re-queue cleanly in `mongosh`:
+   - `status: "delivery_uncertain"`: SMTP connection dropped or timed out after `DATA` submission; verify in your Sent folder / provider logs before re-queueing so duplicate emails are not sent.
+   - `status: "failed"` (`attemptCount >= 3`): once the root cause (e.g., expired SMTP password or domain SPF/DKIM issue) is fixed, re-queue cleanly in `mongosh`:
      ```js
      db.emailnotifications.updateMany(
        { status: "failed", recipientVerified: true },
-       { $set: { status: "pending", attemptCount: 0, nextRetryAt: new Date() }, $unset: { lockedUntil: "", lastError: "" } }
+       { $set: { status: "pending", attemptCount: 0, nextRetryAt: new Date() }, $unset: { lockedUntil: "", claimToken: "", lastError: "" } }
      );
      ```
-   - `status: "sending"` with stale `lockedUntil`: automatically recovered by the lease worker on its next sweep.
+   - `status: "sending"` with stale `leaseExpiresAt`: automatically recovered by the lease worker on its next sweep (or moved to `delivery_uncertain` on final attempt).
 
 ---
 

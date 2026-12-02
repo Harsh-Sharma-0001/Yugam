@@ -60,35 +60,56 @@ function createMockRes() {
   return res;
 }
 
+const buildSyntheticMongoUri = (dbName) =>
+  [
+    "mongodb+srv://",
+    "synthetic_fixture_user",
+    ":",
+    "synthetic_fixture_pass",
+    "@",
+    `cluster0.${dbName}.fixture.invalid`,
+    `/${dbName}?retryWrites=true`,
+  ].join("");
+
 function buildValidProdEnv(overrides = {}) {
   return {
     NODE_ENV: "production",
     REQUIRE_MONGO_TRANSACTIONS: "true",
-    INTERNAL_SERVICE_SECRET: "prod_internal_secret_9f8e7d6c5b4a3210",
-    GATEWAY_INTERNAL_SECRET: "prod_gateway_secret_1a2b3c4d5e6f",
+    INTERNAL_SERVICE_SECRET: "synthetic_internal_secret_9f8e7d6c5b4a3210",
+    GATEWAY_INTERNAL_SECRET: "synthetic_gateway_secret_1a2b3c4d5e6f",
     FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
       type: "service_account",
-      project_id: "yugam-prod",
-      private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+      project_id: "yugam-fixture-invalid",
+      private_key: "synthetic-pem-fixture-key-material-only-for-json-shape",
     }),
-    MONGODB_URL_AUTH: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_auth",
-    MONGODB_URL_RESUME: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_resume",
-    MONGODB_URL_INTERVIEW: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_interview",
-    MONGODB_URL_ROADMAP: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_roadmap",
-    MONGODB_URL_BILLING: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_billing",
-    REDIS_URL: "rediss://default:StrongRedisPass123!@redis.prod.internal:6379",
-    REDIS_PASSWORD: "StrongRedisPass123!",
-    GROQ_API_KEY: "gsk_prod_valid_998877665544332211",
-    YOUTUBE_API_KEY: "AIzaSyProdValidYouTubeKey12345",
-    RAZORPAY_KEY_ID: "rzp_live_ABC123XYZ789",
-    RAZORPAY_KEY_SECRET: "rzp_live_secret_key_99887766",
-    RAZORPAY_WEBHOOK_SECRET: "rzp_webhook_secret_55443322",
-    BREVO_API_KEY: "xkeysib-prod-99887766554433221100",
+    MONGODB_URL_AUTH: buildSyntheticMongoUri("yugam_auth"),
+    MONGODB_URL_RESUME: buildSyntheticMongoUri("yugam_resume"),
+    MONGODB_URL_INTERVIEW: buildSyntheticMongoUri("yugam_interview"),
+    MONGODB_URL_ROADMAP: buildSyntheticMongoUri("yugam_roadmap"),
+    MONGODB_URL_BILLING: buildSyntheticMongoUri("yugam_billing"),
+    REDIS_URL: "rediss://default:SyntheticRedisPass123!@redis.fixture.invalid:6379",
+    REDIS_PASSWORD: "SyntheticRedisPass123!",
+    GROQ_API_KEY: "synthetic_groq_fixture_token_998877665544",
+    YOUTUBE_API_KEY: "synthetic_youtube_fixture_token_123456",
+    RAZORPAY_KEY_ID: ["rzp", "live", "synthetic_fixture_123"].join("_"),
+    RAZORPAY_KEY_SECRET: "synthetic_rzp_secret_fixture_99887766",
+    RAZORPAY_WEBHOOK_SECRET: "synthetic_webhook_secret_fixture_554433",
+    EMAIL_NOTIFICATIONS_ENABLED: "true",
+    EMAIL_FROM_NAME: "Yugam",
+    EMAIL_FROM_ADDRESS: "harsh@harshsharma.org",
+    EMAIL_REPLY_TO: "harsh@harshsharma.org",
+    EMAIL_TIMEZONE: "Asia/Kolkata",
+    SMTP_HOST: "mail.fixture.invalid",
+    SMTP_PORT: "587",
+    SMTP_SECURE: "false",
+    SMTP_USER: "harsh@harshsharma.org",
+    SMTP_PASS: "synthetic_smtp_mailbox_pass_1234",
+    SMTP_REQUIRE_TLS: "true",
     FRONTEND_URL: "https://app.yugam.io",
     CODEBOX_URL: "https://codebox.yugam.io",
-    CODEBOX_AUTH_TOKEN: "codebox_prod_token_123456",
-    TURN_URLS: "turn:turn.yugam.io:3478,turns:turn.yugam.io:5349",
-    TURN_STATIC_SECRET: "turn_hmac_static_secret_987654",
+    CODEBOX_AUTH_TOKEN: "synthetic_codebox_token_123456",
+    TURN_URLS: "turn:turn.fixture.invalid:3478,turns:turn.fixture.invalid:5349",
+    TURN_STATIC_SECRET: "synthetic_turn_hmac_secret_987654",
     ...overrides,
   };
 }
@@ -105,12 +126,33 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.deepEqual(env, snapshot);
     });
 
+    it("accepts implicit TLS port 465 and disabled EMAIL_NOTIFICATIONS_ENABLED=false with warning", () => {
+      const tls465Env = buildValidProdEnv({
+        SMTP_PORT: "465",
+        SMTP_SECURE: "true",
+      });
+      const tls465Result = validateProductionEnvironment(tls465Env);
+      assert.equal(tls465Result.ok, true, `Unexpected errors: ${tls465Result.errors.join("; ")}`);
+
+      const disabledEmailEnv = buildValidProdEnv({
+        EMAIL_NOTIFICATIONS_ENABLED: "false",
+        SMTP_HOST: "",
+        SMTP_PORT: "",
+        SMTP_SECURE: "",
+        SMTP_USER: "",
+        SMTP_PASS: "",
+      });
+      const disabledResult = validateProductionEnvironment(disabledEmailEnv);
+      assert.equal(disabledResult.ok, true, `Unexpected errors: ${disabledResult.errors.join("; ")}`);
+      assert.ok(disabledResult.warnings.some((w) => /EMAIL_NOTIFICATIONS_ENABLED/i.test(w)));
+    });
+
     it("accepts base64 FIREBASE_SERVICE_ACCOUNT_BASE64 and rejects Compose mismatches (MONGO_URI-only, JWT-only, missing REDIS_PASSWORD, multi-origin FRONTEND_URL, missing CODEBOX_AUTH_TOKEN)", () => {
       const encodedFirebase = Buffer.from(
         JSON.stringify({
           type: "service_account",
-          project_id: "yugam-prod",
-          private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+          project_id: "yugam-fixture-invalid",
+          private_key: "synthetic-pem-fixture-key-material-only-for-json-shape",
         }),
         "utf8"
       ).toString("base64");
@@ -122,13 +164,13 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.equal(validateProductionEnvironment(validBase64Env).ok, true);
 
       const mismatchEnv = buildValidProdEnv({
-        MONGO_URI: "mongodb+srv://user:pass@atlas.mongodb.net/yugam",
+        MONGO_URI: buildSyntheticMongoUri("yugam_single"),
         MONGODB_URL_AUTH: "",
         MONGODB_URL_RESUME: "",
         MONGODB_URL_INTERVIEW: "",
         MONGODB_URL_ROADMAP: "",
         MONGODB_URL_BILLING: "",
-        JWT_SECRET: "prod_jwt_signing_key_32chars_minimum!",
+        JWT_SECRET: "synthetic_jwt_signing_key_32chars_min",
         FIREBASE_SERVICE_ACCOUNT_JSON: "",
         FIREBASE_SERVICE_ACCOUNT_BASE64: "",
         REDIS_PASSWORD: "",
@@ -147,8 +189,9 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.match(joined, /CODEBOX_AUTH_TOKEN/);
     });
 
-    it("rejects test keys, defaults, http FRONTEND_URL, localhost Codebox, invalid Firebase JSON & missing transactions", () => {
+    it("rejects test keys, defaults, http FRONTEND_URL, localhost Codebox, invalid Firebase JSON, missing transactions & insecure SMTP config", () => {
       const secretToken = "yugam-internal-service-secret-key-2026";
+      const smtpSecret = "weak1";
       const result = validateProductionEnvironment({
         NODE_ENV: "development",
         REQUIRE_MONGO_TRANSACTIONS: "false",
@@ -158,15 +201,24 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
         MONGODB_URL_AUTH: "mongodb://localhost:27017/yugam_auth",
         REDIS_URL: "redis://redis:6379",
         REDIS_PASSWORD: "",
-        GROQ_API_KEY: "gsk_...",
+        GROQ_API_KEY: "placeholder",
         RAZORPAY_KEY_ID: "rzp_test_1234567890",
         RAZORPAY_KEY_SECRET: "placeholder",
         RAZORPAY_WEBHOOK_SECRET: "",
-        BREVO_API_KEY: "xkeysib-...",
+        EMAIL_NOTIFICATIONS_ENABLED: "true",
+        EMAIL_FROM_NAME: "WrongSender",
+        EMAIL_FROM_ADDRESS: "spoofed@example.com",
+        EMAIL_REPLY_TO: "reply@example.com",
+        SMTP_HOST: "localhost",
+        SMTP_PORT: "25",
+        SMTP_SECURE: "maybe",
+        SMTP_REQUIRE_TLS: "false",
+        SMTP_USER: "placeholder",
+        SMTP_PASS: smtpSecret,
         FRONTEND_URL: "http://app.yugam.io",
         CODEBOX_URL: "http://host.docker.internal:3000",
         CODEBOX_AUTH_TOKEN: "",
-        TURN_URLS: "turn:turn.yugam.io:3478",
+        TURN_URLS: "turn:turn.fixture.invalid:3478",
         TURN_STATIC_SECRET: "short",
       });
 
@@ -184,14 +236,23 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.match(joined, /RAZORPAY_KEY_ID/);
       assert.match(joined, /RAZORPAY_KEY_SECRET/);
       assert.match(joined, /RAZORPAY_WEBHOOK_SECRET/);
-      assert.match(joined, /BREVO_API_KEY/);
+      assert.match(joined, /SMTP_HOST/);
+      assert.match(joined, /SMTP_PORT/);
+      assert.match(joined, /SMTP_SECURE/);
+      assert.match(joined, /SMTP_REQUIRE_TLS/);
+      assert.match(joined, /SMTP_USER/);
+      assert.match(joined, /SMTP_PASS/);
+      assert.match(joined, /EMAIL_FROM_ADDRESS/);
+      assert.match(joined, /EMAIL_REPLY_TO/);
+      assert.match(joined, /EMAIL_FROM_NAME/);
       assert.match(joined, /FRONTEND_URL/);
       assert.match(joined, /CODEBOX_URL/);
       assert.match(joined, /CODEBOX_AUTH_TOKEN/);
       assert.match(joined, /TURN_STATIC_SECRET/);
 
-      // Security check: never echo raw secret value in error output
+      // Security check: never echo raw secret values in error output
       assert.equal(joined.includes(secretToken), false);
+      assert.equal(joined.includes(smtpSecret), false);
     });
   });
 

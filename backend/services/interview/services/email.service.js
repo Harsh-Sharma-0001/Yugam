@@ -1,10 +1,163 @@
 import "../env.js";
 import crypto from "crypto";
+import nodemailer from "nodemailer";
+import { createLogger, redactPiiString } from "../../../shared/logger.js";
 import EmailNotification from "../models/emailNotification.model.js";
 import { renderInterviewNotificationEmail } from "../templates/interviewNotification.template.js";
 
+const logger = createLogger("interview-email-service");
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const EMAIL_LEASE_DURATION_MS = 2 * 60 * 1000;
+
+let cachedSmtpTransport = null;
+
+function parseBooleanEnv(value, defaultValue) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return defaultValue;
+  }
+  return String(value).trim().toLowerCase() === "true";
+}
+
+function parsePositiveIntEnv(value, fallback = null) {
+  const num = Number.parseInt(String(value ?? "").trim(), 10);
+  return Number.isInteger(num) && num > 0 ? num : fallback;
+}
+
+export function getSmtpRuntimeConfig(env = process.env) {
+  const host = String(env.SMTP_HOST || "").trim();
+  const port = parsePositiveIntEnv(env.SMTP_PORT, null);
+  const secure = parseBooleanEnv(env.SMTP_SECURE, port === 465);
+  const requireTLS = parseBooleanEnv(env.SMTP_REQUIRE_TLS, true);
+  const user = String(env.SMTP_USER || "").trim();
+  const pass = String(env.SMTP_PASS || "");
+  const connectionTimeout = parsePositiveIntEnv(env.SMTP_CONNECTION_TIMEOUT_MS, 10_000);
+  const greetingTimeout = parsePositiveIntEnv(env.SMTP_GREETING_TIMEOUT_MS, 10_000);
+  const socketTimeout = parsePositiveIntEnv(env.SMTP_SOCKET_TIMEOUT_MS, 30_000);
+  const fromName = String(env.EMAIL_FROM_NAME || "Yugam").trim() || "Yugam";
+  const fromAddress = String(env.EMAIL_FROM_ADDRESS || "harsh@harshsharma.org").trim();
+  const replyTo = String(env.EMAIL_REPLY_TO || "harsh@harshsharma.org").trim();
+  const enabled = String(env.EMAIL_NOTIFICATIONS_ENABLED || "").trim() === "true";
+
+  const isComplete = Boolean(
+    enabled &&
+      host &&
+      port &&
+      port >= 1 &&
+      port <= 65535 &&
+      user &&
+      pass &&
+      EMAIL_REGEX.test(fromAddress) &&
+      EMAIL_REGEX.test(replyTo)
+  );
+
+  return {
+    enabled,
+    isComplete,
+    host,
+    port,
+    secure,
+    requireTLS,
+    user,
+    pass,
+    connectionTimeout,
+    greetingTimeout,
+    socketTimeout,
+    fromName,
+    fromAddress,
+    replyTo,
+  };
+}
+
+function getReusableSmtpTransporter(cfg, createTransportFn) {
+  const passDigest = crypto.createHash("sha256").update(cfg.pass).digest("hex");
+  const configKey = [
+    cfg.host,
+    cfg.port,
+    cfg.secure,
+    cfg.requireTLS,
+    cfg.user,
+    passDigest,
+    cfg.connectionTimeout,
+    cfg.greetingTimeout,
+    cfg.socketTimeout,
+  ].join("|");
+
+  if (createTransportFn === nodemailer.createTransport) {
+    if (cachedSmtpTransport && cachedSmtpTransport.key === configKey) {
+      return { transporter: cachedSmtpTransport.transporter, shouldCloseAfterSend: false };
+    }
+    if (cachedSmtpTransport?.transporter?.close) {
+      try {
+        cachedSmtpTransport.transporter.close();
+      } catch {
+        // ignore transport close error
+      }
+    }
+  }
+
+  const transporter = createTransportFn({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    requireTLS: cfg.requireTLS,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass,
+    },
+    connectionTimeout: cfg.connectionTimeout,
+    greetingTimeout: cfg.greetingTimeout,
+    socketTimeout: cfg.socketTimeout,
+    tls: {
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    },
+  });
+
+  if (createTransportFn === nodemailer.createTransport) {
+    cachedSmtpTransport = { key: configKey, transporter };
+    return { transporter, shouldCloseAfterSend: false };
+  }
+
+  return { transporter, shouldCloseAfterSend: true };
+}
+
+function classifySmtpError(err) {
+  if (typeof err?.isAmbiguousDelivery === "boolean") {
+    return err.isAmbiguousDelivery;
+  }
+  if (err?.name === "AbortError" || err?.name === "TimeoutError") {
+    return true;
+  }
+  const code = String(err?.code || "").toUpperCase();
+  const command = String(err?.command || "").toUpperCase();
+  const responseCode = Number(err?.responseCode || err?.statusCode || 0);
+
+  // Definite auth, TLS certificate, or pre-acceptance SMTP rejections are never ambiguous
+  if (
+    code === "EAUTH" ||
+    code.startsWith("ERR_TLS") ||
+    code.includes("CERT") ||
+    code === "SMTP_RECIPIENT_REJECTED" ||
+    responseCode >= 500 ||
+    command === "CONN" ||
+    command === "AUTH"
+  ) {
+    return false;
+  }
+
+  // Socket drops, connection resets, or timeouts after DATA submission may have reached the MTA
+  if (
+    command === "DATA" ||
+    code === "ETIMEDOUT" ||
+    code === "ESOCKET" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE"
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 const isSlug = (val) => {
   if (!val) return true;
@@ -13,98 +166,179 @@ const isSlug = (val) => {
 };
 
 /**
- * Sends a transactional email directly via Brevo HTTP API.
+ * Sends a transactional email directly via authenticated Nodemailer SMTP.
  */
-export async function sendViaBrevo({
-  toEmail,
-  toName = "Student",
-  subject,
-  htmlContent,
-  textContent,
-  idempotencyKey,
-}) {
-  const isEnabled = process.env.EMAIL_NOTIFICATIONS_ENABLED === "true";
-  const apiKey = process.env.BREVO_API_KEY;
-
-  if (!toEmail || !EMAIL_REGEX.test(String(toEmail).trim())) {
-    throw new Error(`Invalid recipient email address: '${toEmail}'`);
-  }
-
-  // Gracefully skip if notifications are disabled or API key is not configured
-  if (!isEnabled || !apiKey) {
-    console.warn("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or BREVO_API_KEY not set");
-    return {
-      success: true,
-      messageId: "MOCK_DISPATCH_BREVO_DISABLED",
-      skipped: true,
-    };
-  }
-
-  const senderEmail = process.env.EMAIL_FROM_ADDRESS || "notifications@yugam.io";
-  const senderName = process.env.EMAIL_FROM_NAME || "Yugam";
-
-  const payload = {
-    sender: {
-      name: senderName,
-      email: senderEmail,
-    },
-    to: [
-      {
-        email: toEmail.trim(),
-        name: toName.trim() || "Student",
-      },
-    ],
+export function createSendViaSmtp({ createTransportFn = nodemailer.createTransport } = {}) {
+  return async ({
+    toEmail,
+    toName = "Student",
     subject,
     htmlContent,
     textContent,
-  };
+    idempotencyKey,
+  }) => {
+    const trimmedRecipient = String(toEmail || "").trim();
+    if (!trimmedRecipient || !EMAIL_REGEX.test(trimmedRecipient)) {
+      throw new Error(`Invalid recipient email address: '${toEmail}'`);
+    }
 
-  const headers = {
-    "api-key": apiKey,
-    "Content-Type": "application/json",
-    Accept: "application/json",
+    const cfg = getSmtpRuntimeConfig(process.env);
+
+    // Gracefully skip if notifications are disabled or SMTP configuration is incomplete
+    if (!cfg.isComplete) {
+      console.warn("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or SMTP configuration incomplete");
+      return {
+        success: true,
+        messageId: "MOCK_DISPATCH_SMTP_SKIPPED",
+        skipped: true,
+      };
+    }
+
+    const senderDomain = cfg.fromAddress.split("@")[1] || "harshsharma.org";
+    const derivedMessageId = idempotencyKey
+      ? `<yugam-${crypto
+          .createHash("sha256")
+          .update(String(idempotencyKey))
+          .digest("hex")
+          .slice(0, 24)}@${senderDomain}>`
+      : undefined;
+
+    const { transporter, shouldCloseAfterSend } = getReusableSmtpTransporter(
+      cfg,
+      createTransportFn
+    );
+
+    const recipientNameClean = String(toName || "Student").trim() || "Student";
+    const mailOptions = {
+      from: {
+        name: cfg.fromName,
+        address: cfg.fromAddress,
+      },
+      replyTo: cfg.replyTo,
+      to: {
+        name: recipientNameClean,
+        address: trimmedRecipient,
+      },
+      envelope: {
+        from: cfg.fromAddress,
+        to: trimmedRecipient,
+      },
+      subject,
+      html: htmlContent,
+      ...(textContent !== undefined ? { text: textContent } : {}),
+      ...(derivedMessageId ? { messageId: derivedMessageId } : {}),
+    };
+
+    try {
+      const info = await transporter.sendMail(mailOptions);
+      const rejected = Array.isArray(info?.rejected)
+        ? info.rejected.map((entry) => String(entry).trim().toLowerCase())
+        : [];
+      const accepted = Array.isArray(info?.accepted)
+        ? info.accepted.map((entry) => String(entry).trim().toLowerCase())
+        : null;
+
+      if (
+        rejected.includes(trimmedRecipient.toLowerCase()) ||
+        rejected.length > 0 ||
+        (accepted !== null && !accepted.includes(trimmedRecipient.toLowerCase()))
+      ) {
+        const rejectionErr = new Error("SMTP server did not accept recipient address");
+        rejectionErr.code = "SMTP_RECIPIENT_REJECTED";
+        rejectionErr.isAmbiguousDelivery = false;
+        throw rejectionErr;
+      }
+
+      return {
+        success: true,
+        messageId: info?.messageId || derivedMessageId || "SMTP_SENT",
+        accepted: info?.accepted || [trimmedRecipient],
+      };
+    } catch (smtpErr) {
+      const isAmbiguous = classifySmtpError(smtpErr);
+      smtpErr.isAmbiguousDelivery = isAmbiguous;
+      logger.error("SMTP delivery failed", {
+        code: smtpErr?.code || "SMTP_ERROR",
+        command: smtpErr?.command || null,
+        responseCode: smtpErr?.responseCode || null,
+        ambiguous: isAmbiguous,
+        detail: redactPiiString(smtpErr?.message || "SMTP send error"),
+      });
+      throw smtpErr;
+    } finally {
+      if (shouldCloseAfterSend && typeof transporter?.close === "function") {
+        try {
+          transporter.close();
+        } catch {
+          // ignore close error
+        }
+      }
+    }
   };
-  if (idempotencyKey) {
-    headers["Idempotency-Key"] = String(idempotencyKey);
+}
+
+export const sendViaSmtp = createSendViaSmtp();
+
+/**
+ * Verifies live SMTP connectivity, TLS negotiation, and mailbox authentication without sending mail.
+ */
+export async function verifySmtpTransport({ createTransportFn = nodemailer.createTransport } = {}) {
+  const cfg = getSmtpRuntimeConfig(process.env);
+  if (!cfg.isComplete) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: "EMAIL_NOTIFICATIONS_ENABLED or SMTP configuration incomplete",
+    };
   }
 
-  const response = await fetch("https://api.brevo.com/v3/smtp/email", {
-    method: "POST",
-    headers,
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(10_000),
-  }).catch((networkErr) => {
-    networkErr.isAmbiguousDelivery = true;
-    throw networkErr;
+  const transporter = createTransportFn({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    requireTLS: cfg.requireTLS,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass,
+    },
+    connectionTimeout: cfg.connectionTimeout,
+    greetingTimeout: cfg.greetingTimeout,
+    socketTimeout: cfg.socketTimeout,
+    tls: {
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    },
   });
 
-  if (!response.ok) {
-    let errorDetail = "";
-    try {
-      const errJson = await response.json();
-      errorDetail = errJson.message || JSON.stringify(errJson);
-    } catch {
-      errorDetail = await response.text().catch(() => "");
-    }
-    console.error("[EmailService] Delivery failed with HTTP", response.status);
-    const apiErr = new Error(`Brevo API error (${response.status}): ${errorDetail}`);
-    apiErr.statusCode = response.status;
-    apiErr.isAmbiguousDelivery = response.status >= 500;
-    throw apiErr;
-  }
-
-  let data;
   try {
-    data = await response.json();
-  } catch (parseErr) {
-    parseErr.isAmbiguousDelivery = true;
-    throw parseErr;
+    await transporter.verify();
+    return {
+      ok: true,
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      requireTLS: cfg.requireTLS,
+      user: cfg.user,
+      fromAddress: cfg.fromAddress,
+      replyTo: cfg.replyTo,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skipped: false,
+      code: err?.code || "SMTP_VERIFY_FAILED",
+      responseCode: err?.responseCode || null,
+      message: redactPiiString(err?.message || "SMTP verification failed"),
+    };
+  } finally {
+    if (typeof transporter?.close === "function") {
+      try {
+        transporter.close();
+      } catch {
+        // ignore close error
+      }
+    }
   }
-  const messageId = data.messageId || "BREVO_SENT";
-  return {
-    success: true,
-    messageId,
-  };
 }
 
 /**
@@ -296,7 +530,7 @@ export function createEnqueueInterviewNotifications({
 export function createProcessPendingNotifications({
   EmailNotificationModel = EmailNotification,
   fetchAuthStudentsFn = fetchAuthStudents,
-  sendViaBrevoFn = sendViaBrevo,
+  sendEmailFn = sendViaSmtp,
 } = {}) {
   return async () => {
     const now = new Date();
@@ -451,7 +685,7 @@ export function createProcessPendingNotifications({
 
         const providerIdempotencyKey =
           claimed.providerIdempotencyKey || claimed.idempotencyKey;
-        const sendResult = await sendViaBrevoFn({
+        const sendResult = await sendEmailFn({
           toEmail: verifiedEmail,
           toName: verifiedName,
           subject: emailContent.subject,
@@ -467,7 +701,7 @@ export function createProcessPendingNotifications({
             recipientEmail: verifiedEmail,
             recipientName: verifiedName,
             recipientVerified,
-            providerMessageId: sendResult.messageId || "MOCK_DISPATCH_BREVO_DISABLED",
+            providerMessageId: sendResult.messageId || "MOCK_DISPATCH_SMTP_SKIPPED",
             lastError: null,
           });
           if (finalized) skipped++;
@@ -477,7 +711,7 @@ export function createProcessPendingNotifications({
             recipientEmail: verifiedEmail,
             recipientName: verifiedName,
             recipientVerified,
-            providerMessageId: sendResult.messageId || "BREVO_SENT",
+            providerMessageId: sendResult.messageId || "SMTP_SENT",
             providerIdempotencyKey,
             sentAt: new Date(),
             lastError: null,
@@ -496,13 +730,13 @@ export function createProcessPendingNotifications({
         );
 
         if (isAmbiguous) {
-          // P1-11: Ambiguous POST outcome (network/timeout/5xx) must NOT blindly switch
-          // back to plain "failed" or lose its idempotency key.
+          // P1-11: Ambiguous SMTP delivery outcome must NOT blindly switch
+          // back to plain "failed" or trigger unsafe duplicate retransmission.
           const finalized = await finalizeClaimedJob({
             status: "delivery_uncertain",
             providerIdempotencyKey,
             nextRetryAt: null,
-            lastError: sendErr.message || "Brevo delivery outcome uncertain",
+            lastError: sendErr.message || "SMTP delivery outcome uncertain",
           });
           if (finalized) failed++;
         } else {
@@ -512,13 +746,13 @@ export function createProcessPendingNotifications({
           const finalized = await finalizeClaimedJob({
             status: "failed",
             nextRetryAt: new Date(Date.now() + backoffMinutes * 60_000),
-            lastError: sendErr.message || "Failed to dispatch email via Brevo",
+            lastError: sendErr.message || "Failed to dispatch email via SMTP",
           });
           if (finalized) failed++;
         }
       }
 
-      // Small pacing delay to respect Brevo free-tier rate limits during batches
+      // Small pacing delay between recipients during batches
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
 

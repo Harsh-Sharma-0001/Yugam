@@ -1,6 +1,10 @@
 **/.env
 **/.env.*
 !**/.env.example
+*serviceAccountKey*.json
+**/*serviceAccountKey*.json
+*.pem
+*.key
 **/node_modules
 **/uploads
 .git

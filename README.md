@@ -10,7 +10,7 @@
 [![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%7C%20Vite%208%20%7C%20TailwindCSS%20v4-blue.svg)](#-frontend-client--design-system)
 [![Backend](https://img.shields.io/badge/Backend-Node.js%2020%20%7C%20Express%205-green.svg)](#-microservices-deep-dive)
 [![Real-Time](https://img.shields.io/badge/Real--Time-WebRTC%20%7C%20Socket.IO-yellow.svg)](#yugam-live-studio-candidate--interviewer-views)
-[![Notifications](https://img.shields.io/badge/Notifications-Brevo%20Transactional%20Email-0B996F.svg)](#-automated-institutional-email-notifications-brevo-api)
+[![Notifications](https://img.shields.io/badge/Notifications-Authenticated%20Domain%20SMTP-0B996F.svg)](#-automated-institutional-email-notifications-domain-smtp)
 [![Testing](https://img.shields.io/badge/Tests-183%20Backend%20%7C%203%20Frontend%20Passing-brightgreen.svg)](#-automated-testing-suite-183-backend--3-frontend-tests)
 [![Operations](https://img.shields.io/badge/Runbook-OPERATIONS.md-111827.svg)](./OPERATIONS.md)
 [![AI Orchestration](https://img.shields.io/badge/AI%20Orchestration-LangChain%20%7C%20LangGraph%20%7C%20Groq%20Llama%203.3%2070B-orange.svg)](#ai-interview--anti-gibberish-proctor-engine)
@@ -19,7 +19,7 @@
 [![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](LICENSE)
 
 <p align="center">
-  <b>Yugam</b> is an enterprise-grade, multi-tenant B2B college placement and technical assessment ecosystem. Engineered for universities and technical academies, Yugam connects <b>College Placement Administrators</b>, <b>Technical Faculty Trainers</b>, and <b>Candidate Students</b> under a unified institutional hierarchy. It powers end-to-end placement readiness—from <b>verifiable 3-tier academic profiles</b> and <b>interactive split-screen career studios</b>, to <b>automated Brevo transactional email notifications</b>, <b>scheduled faculty-led WebRTC live video interviews</b> with real-time shared coding, and <b>proctored conversational AI mock interviews</b> with deterministic anti-gibberish scoring and domain competency tracking (DSA, Technical, Communication).
+  <b>Yugam</b> is an enterprise-grade, multi-tenant B2B college placement and technical assessment ecosystem. Engineered for universities and technical academies, Yugam connects <b>College Placement Administrators</b>, <b>Technical Faculty Trainers</b>, and <b>Candidate Students</b> under a unified institutional hierarchy. It powers end-to-end placement readiness—from <b>verifiable 3-tier academic profiles</b> and <b>interactive split-screen career studios</b>, to <b>automated authenticated SMTP email notifications</b>, <b>scheduled faculty-led WebRTC live video interviews</b> with real-time shared coding, and <b>proctored conversational AI mock interviews</b> with deterministic anti-gibberish scoring and domain competency tracking (DSA, Technical, Communication).
 </p>
 
 ---
@@ -47,7 +47,7 @@
     - [AI Domain Competencies (DSA, Technical, Communication)](#ai-domain-competencies-dsa-technical-communication)
     - [Advanced Filtering, Top-N Slicing & Formula-Safe Exports (CWE-1236)](#advanced-filtering-top-n-slicing--formula-safe-exports-cwe-1236)
     - [Institutional Governance, Bulk Provisioning & Last Admin Guard](#institutional-governance-bulk-provisioning--last-admin-guard)
-- [Automated Institutional Email Notifications (Brevo API)](#-automated-institutional-email-notifications-brevo-api)
+- [Automated Institutional Email Notifications (Domain SMTP)](#-automated-institutional-email-notifications-domain-smtp)
   - [Architecture & Transactional Event Flow](#architecture--transactional-event-flow)
   - [Branded Obsidian & Emerald Template Caliber](#branded-obsidian--emerald-template-caliber)
   - [Persistent Queue, Idempotency & Bounded Retry](#persistent-queue-idempotency--bounded-retry)
@@ -94,7 +94,7 @@ Modern university placement cells and corporate technical recruitment drives req
 
 1. **Multi-Tenant Institutional Scoping**: All users, performance records, interview schedules, assignments, notifications, and audit logs are strictly scoped by `institutionId` (e.g. `"GLA_UNIVERSITY"`), dynamically resolving college identities across all portal headers and student communications.
 2. **Tri-Role Institutional Hierarchy**: Dedicated capabilities for **Students** (practice, live assessments & studios), **Technical Faculty Trainers** (scheduling, live room conducting & rubric evaluation), and **College Placement Admins** (governance, academic verification, bulk provisioning & performance analytics).
-3. **Automated Brevo Transactional Email Notifications**: Multi-tenant email dispatch system that reliably notifies students whenever faculty schedules, reschedules, or cancels an interview—complete with Asia/Kolkata date formatting, college name resolution, persistent queueing, and exponential backoff retry.
+3. **Automated Transactional Email Notifications**: Multi-tenant authenticated SMTP dispatch system that reliably notifies students whenever faculty schedules, reschedules, or cancels an interview—complete with Asia/Kolkata date formatting, college name resolution, persistent queueing, and exponential backoff retry.
 4. **Yugam Live Studio (`/live-interview/:scheduleId`)**: Low-latency peer-to-peer WebRTC video studio featuring authoritative Socket.IO room presence (`Peer Connected` vs. `Waiting for Peer...`), real-time question push with **Trainer Voice Dictation**, candidate speech-to-text transcription, synchronized Monaco code editor with multi-language isolated execution, and 6-criteria weighted rubric grading.
 5. **AI Interview & Anti-Gibberish Proctor Engine**: Multi-turn LangGraph agent powered by Groq `llama-3.3-70b-versatile`, with real-time per-question grading, deterministic anti-gibberish proctor validation (`answerValidator.js` awarding `0/100` on nonsense answers), deterministic overall score aggregation, and downloadable PDF reports.
 6. **AI Domain Competency Analytics (DSA, Technical, Communication)**: Automated question and rubric classification categorizing student performance into standard engineering competencies, powering an institutional directory with multi-metric sorting, **Top-N** cohort slicing, and **CWE-1236 spreadsheet injection-proof** exports.
@@ -113,7 +113,7 @@ Modern university placement cells and corporate technical recruitment drives req
 │ • Yugam Live Studio (Student)│ • Real-Time Voice Dictate     │ • AI Domain Competencies   │
 │ • Resume Studio (/resume)    │ • 6-Criteria Rubric Scoring   │ • Top-N Slicing & Exports  │
 │ • Resume Scorer (/scorer)    │ • Strengths & Weaknesses Tags │ • Academic Verification    │
-│ • Career Roadmap (/roadmap)  │ • Brevo Email Notifications   │ • Bulk User Provisioning   │
+│ • Career Roadmap (/roadmap)  │ • SMTP Email Notifications    │ • Bulk User Provisioning   │
 │ • 3-Tier Verified Academia   │ • Redacted Faculty Notes      │ • Immutable Audit Logs     │
 │ • Tasks & Assignment Submits │ • Task Creation & Feedback    │ • Last Admin Security Guard│
 └──────────────────────────────┴───────────────────────────────┴────────────────────────────┘
@@ -180,7 +180,7 @@ Modern university placement cells and corporate technical recruitment drives req
 #### Live Interview Scheduling & Candidate Strengths/Improvements
 - **Targeted Scheduling**: Schedule individual candidate sessions or broadcast section-wide technical rounds (`targetType: SECTION`).
 - **Candidate Strengths & Areas for Improvement**: Tag key student strengths and weaknesses with automatic pending input flush on submission.
-- **Brevo Email Alerts**: Schedules automatically trigger branded notification emails with session timing, role, and guidance.
+- **Transactional Email Alerts**: Schedules automatically trigger branded notification emails via authenticated Domain SMTP with session timing, role, and guidance.
 
 #### Session Explorer & Redacted Private Notes
 - **Detailed Session Explorer**: Complete candidate response history, submitted code solutions, and dimensional AI criteria scores.
@@ -232,9 +232,9 @@ Modern university placement cells and corporate technical recruitment drives req
 
 ---
 
-## 📧 Automated Institutional Email Notifications (Brevo API)
+## 📧 Automated Institutional Email Notifications (Domain SMTP)
 
-Yugam integrates an automated transactional email notification engine built directly into `backend/services/interview` utilizing the **Brevo Transactional Email HTTP API (`POST https://api.brevo.com/v3/smtp/email`)**.
+Yugam integrates an automated transactional email notification engine built directly into `backend/services/interview` utilizing **authenticated Domain SMTP (`nodemailer` over TLS/STARTTLS using `harsh@harshsharma.org`)**.
 
 ```mermaid
 sequenceDiagram
@@ -244,7 +244,7 @@ sequenceDiagram
     participant EmailSvc as email.service.js
     participant Queue as MongoDB EmailNotification
     participant Worker as Background Retry Worker
-    participant Brevo as Brevo HTTP API
+    participant SMTP as Northwest Domain SMTP (TLS)
     actor Student as Candidate Student
 
     Faculty->>ScheduleCtrl: POST /api/interview/schedule (Individual or Section)
@@ -258,13 +258,16 @@ sequenceDiagram
 
     Worker->>Queue: Atomically claim due pending jobs (status: sending)
     loop For each job
-        Worker->>Brevo: POST /v3/smtp/email (api-key, sender, to, subject, html)
-        alt Success (201/200)
-            Brevo-->>Worker: HTTP 201 Created (messageId)
+        Worker->>SMTP: sendMail (from harsh@harshsharma.org, replyTo, to, subject, html)
+        alt SMTP Accepted Recipient
+            SMTP-->>Worker: 250 OK (messageId)
             Worker->>Queue: Mark status = "sent", sentAt = now()
-            Brevo-->>Student: Deliver branded Obsidian & Emerald Email
-        else Failure / Rate Limit / Network
-            Brevo-->>Worker: HTTP Error / Timeout
+            SMTP-->>Student: Deliver branded Obsidian & Emerald Email
+        else Post-DATA Drop / Ambiguous Outcome
+            SMTP-->>Worker: Socket Reset / Timeout
+            Worker->>Queue: Mark status = "delivery_uncertain" (no blind retry)
+        else Pre-Delivery Auth / 5xx Rejection
+            SMTP-->>Worker: EAUTH / Rejected Recipient
             Worker->>Queue: Mark status = "failed", backoff retry (1m / 5m / 15m)
         end
         Worker->>Worker: 150ms pacing delay between recipients
@@ -329,13 +332,13 @@ flowchart TB
     subgraph Services ["Backend Microservices Network"]
         AuthSvc["Auth Service :8001<br/>RBAC, Academic Queue, AuditLog & Provisioning"]
         ResumeSvc["Resume Service :8002<br/>PDF Magic-Byte, LangChain Extraction & ATS Scorer"]
-        InterviewSvc["Interview & Live Studio :8003<br/>WebRTC Signaling, Socket.IO, Brevo Email, LangGraph & Directory"]
+        InterviewSvc["Interview & Live Studio :8003<br/>WebRTC Signaling, Socket.IO, Domain SMTP, LangGraph & Directory"]
         RoadmapSvc["Roadmap Service :8004<br/>LangGraph Career Paths & YouTube API v3"]
         BillingSvc["Billing Service :8005<br/>Razorpay Checkout & Atomic Ledger"]
     end
 
     subgraph ExternalServices ["External Cloud Services"]
-        BrevoAPI["Brevo Transactional Email API<br/>(POST /v3/smtp/email)"]
+        SmtpRelay["Northwest Domain SMTP<br/>(TLS / STARTTLS)"]
         GroqCloud["Groq Cloud API<br/>(Llama 3.3 70B Versatile)"]
     end
 
@@ -357,7 +360,7 @@ flowchart TB
     GW -->|"/api/roadmap/* [x-user-id, x-user-role, x-institution-id]"| RoadmapSvc
     GW -->|"/api/billing/* [x-user-id, x-user-role, x-institution-id]"| BillingSvc
 
-    InterviewSvc -->|"Transactional Email"| BrevoAPI
+    InterviewSvc -->|"Transactional Email (SMTP)"| SmtpRelay
     InterviewSvc -->|"LLM Evaluation & Feedback"| GroqCloud
     InterviewSvc -->|"Code Run / Poll"| ExecutionEngine
     ResumeSvc -.->|"Internal Coin Deduct / Refund"| AuthSvc
@@ -380,7 +383,7 @@ flowchart TB
 | **API Gateway** | `8000` | Express 5, `http-proxy-middleware` | Ingress security, header sanitization, Redis session auth, Socket.IO upgrade |
 | **Auth & Governance** | `8001` | Express 5, Mongoose, Firebase | User RBAC, 3-tier academic queue, bulk provisioning, immutable audit logs |
 | **Resume Intelligence** | `8002` | Express 5, LangChain, Groq | PDF magic-byte validation, structured extraction, deterministic ATS scoring |
-| **Interview & Live Studio** | `8003` | Express 5, Socket.IO, Brevo, LangGraph | WebRTC room signaling, Monaco sync, Brevo email queue, Student Directory |
+| **Interview & Live Studio** | `8003` | Express 5, Socket.IO, Nodemailer SMTP, LangGraph | WebRTC room signaling, Monaco sync, Domain SMTP email queue, Student Directory |
 | **Roadmap & Resource** | `8004` | Express 5, LangGraph, YouTube API | LPA-calibrated learning milestones, official docs, tutorial video discovery |
 | **Billing & Wallet** | `8005` | Express 5, Razorpay SDK | Virtual coin wallet, Razorpay payment verification, idempotent settlement |
 | **CodeBox Sandbox** | `3000` | Node.js, Docker isolated runner | Multi-language code execution (`JS`, `Python`, `Java`, `C++`) with rate limits |
@@ -543,13 +546,13 @@ ok 36 - 23. AI Domain Competency Evaluation, Top-N Slicing & Directory Export Va
   ok 5 - renderInterviewNotificationEmail: INTERVIEW_CANCELLED renders cancellation notice without join urgency
 ok 37 - 24. Email Template Rendering & HTML Sanitization (XSS Prevention)
 
-# Subtest: 25. Brevo HTTP API Dispatch Validation (sendViaBrevo)
+# Subtest: 25. Authenticated SMTP Dispatch Validation (sendViaSmtp)
   ok 1 - Rejects missing or invalid recipient email addresses
   ok 2 - Gracefully skips dispatch when EMAIL_NOTIFICATIONS_ENABLED is not 'true'
-  ok 3 - Gracefully skips dispatch when BREVO_API_KEY is missing
-  ok 4 - Dispatches HTTP POST to Brevo API with valid payload and headers
-  ok 5 - Throws descriptive error when Brevo API responds with HTTP 4xx or 5xx
-ok 38 - 25. Brevo HTTP API Dispatch Validation (sendViaBrevo)
+  ok 3 - Gracefully skips dispatch when SMTP configuration is incomplete
+  ok 4 - Sends mail via SMTP with Yugam <harsh@harshsharma.org>, replyTo, and unchanged HTML/text
+  ok 5 - Throws definite error without marking sent on SMTP auth or recipient rejection
+ok 38 - 25. Authenticated SMTP Dispatch Validation (sendViaSmtp)
 
 # Subtest: 26. Multi-Tenant Institution Isolation & Student Email Verification
   ok 1 - Filters out students belonging to foreign institutions
@@ -564,7 +567,7 @@ ok 39 - 26. Multi-Tenant Institution Isolation & Student Email Verification
 ok 40 - 27. Non-Blocking Scheduling Guarantee & Exponential Backoff Retry Logic
 
 # Subtest: 28. Diagnostic Delivery Logging & Student Email Resolution Fallback
-  ok 1 - Logs '[EmailService] Skipped' when disabled or BREVO_API_KEY is unset without leaking secrets
+  ok 1 - Logs '[EmailService] Skipped' when disabled or SMTP config is incomplete without leaking secrets
   ok 2 - Logs '[EmailService] Delivery failed with HTTP' and sanitizes raw PII from console.error
   ok 3 - Renders student's actual college name and replaces DEFAULT_COLLEGE in email table and footer
   ok 4 - Falls back gracefully to 'Institutional Placement Cell' when college name is missing or raw slug
@@ -702,7 +705,7 @@ Built on **React 19**, **Vite 8**, and **Tailwind CSS v4**:
 ### MongoDB Collections
 - `User`: User profiles, Firebase UIDs, emails, roles (`student`, `trainer`, `admin`), `institutionId`, verified academia, and `pendingAcademicUpdate`.
 - `ScheduledInterview`: Scheduled AI and Live sessions with target type (`INDIVIDUAL` vs `SECTION`), assigned trainer, candidate, college name, and date/time.
-- `EmailNotification`: Persistent transactional email queue tracking `idempotencyKey`, recipient, notification type, status, retry counts, and Brevo message IDs.
+- `EmailNotification`: Persistent transactional email queue tracking `idempotencyKey`, recipient, notification type, status, retry counts, and provider message IDs (retaining historical Brevo IDs alongside new SMTP message IDs).
 - `LiveInterview`: Live room sessions, WebRTC signaling metadata, dynamic questions pushed, 6-criteria rubric scores, strengths/weaknesses, summary feedback, domain scores, and confidential `trainerPrivateNotes`.
 - `Task`: Assignment definitions, target courses, deadlines, and submission records with grades and feedback.
 - `AuditLog`: Immutable audit trail documenting administrative role updates, academic approvals, bulk user imports, and directory exports.
@@ -755,12 +758,21 @@ FRONTEND_URL="https://app.yourdomain.com"
 TURN_URLS="turn:turn.yourdomain.com:3478,turns:turn.yourdomain.com:5349"
 TURN_STATIC_SECRET="your_turn_hmac_secret"
 
-# Brevo Transactional Email Notifications
+# Transactional Email Notifications (Authenticated Domain SMTP)
 EMAIL_NOTIFICATIONS_ENABLED=true
-BREVO_API_KEY="xkeysib-..."
-EMAIL_FROM_ADDRESS="notifications@yugam.io"
 EMAIL_FROM_NAME="Yugam"
+EMAIL_FROM_ADDRESS="harsh@harshsharma.org"
+EMAIL_REPLY_TO="harsh@harshsharma.org"
 EMAIL_TIMEZONE="Asia/Kolkata"
+SMTP_HOST="<smtp_host_from_northwest_dashboard>"
+SMTP_PORT="<465_or_587>"
+SMTP_SECURE="<true_for_465_or_false_for_587>"
+SMTP_USER="harsh@harshsharma.org"
+SMTP_PASS="<your_mailbox_password>"
+SMTP_REQUIRE_TLS=true
+SMTP_CONNECTION_TIMEOUT_MS=10000
+SMTP_GREETING_TIMEOUT_MS=10000
+SMTP_SOCKET_TIMEOUT_MS=30000
 ```
 
 ### `frontend/.env`
@@ -777,10 +789,10 @@ VITE_RAZORPAY_KEY_ID="rzp_test_..."
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) `>= 20.x`
+- [Node.js](https://nodejs.org/) `>= 22.x`
 - [Docker Desktop](https://www.docker.com/) (for Redis and containerized microservices)
 - [Git](https://git-scm.com/)
-- Active API keys for **Groq Cloud**, **Firebase Admin**, **Brevo** (for email alerts), **YouTube Data API v3**, and **Razorpay** (Test Mode).
+- Active credentials for **Groq Cloud**, **Firebase Admin**, **Northwest Registered Agent Domain SMTP** (`harsh@harshsharma.org` for transactional alerts), **YouTube Data API v3**, and **Razorpay** (Test Mode).
 
 ---
 

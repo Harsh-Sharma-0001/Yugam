@@ -20,7 +20,10 @@ import interviewRouter from "./routes/interview.route.js";
 import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
 import redis from "../../shared/redis/redis.js";
 import { initLiveRoomSocket } from "./socket/liveRoom.socket.js";
-import { processPendingNotifications } from "./services/email.service.js";
+import {
+    processPendingNotifications,
+    getSmtpRuntimeConfig,
+} from "./services/email.service.js";
 import { reconcileStaleInterviewReservations } from "./controllers/interview.controller.js";
 import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 
@@ -69,13 +72,11 @@ const startServer = async () => {
         server.listen(PORT, () => {
             console.log(`Interview-service (HTTP + Socket.IO) Started on ${PORT}`);
 
-            const isEmailConfigured =
-                process.env.EMAIL_NOTIFICATIONS_ENABLED === "true" &&
-                Boolean(process.env.BREVO_API_KEY);
-            if (!isEmailConfigured) {
-                console.warn("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or BREVO_API_KEY not set");
+            const smtpCfg = getSmtpRuntimeConfig(process.env);
+            if (!smtpCfg.isComplete) {
+                console.warn("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or SMTP configuration incomplete");
             } else {
-                console.log("[EmailService] Configured with Brevo transactional email delivery");
+                console.log("[EmailService] Configured with authenticated SMTP delivery");
             }
 
             // Start background worker for pending & retry email notifications

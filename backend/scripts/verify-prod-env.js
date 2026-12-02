@@ -186,7 +186,7 @@ export function validateProductionEnvironment(env = process.env) {
     warnings.push("REDIS_URL targets localhost/127.0.0.1; verify multi-replica containers share external Redis.");
   }
 
-  // 5. External AI, Razorpay, YouTube & Brevo keys
+  // 5. External AI, Razorpay, YouTube & Domain SMTP configuration
   if (isWeakOrPlaceholderSecret(source.GROQ_API_KEY, 16)) {
     errors.push("GROQ_API_KEY is missing or uses a placeholder value.");
   }
@@ -210,11 +210,69 @@ export function validateProductionEnvironment(env = process.env) {
     errors.push("RAZORPAY_WEBHOOK_SECRET is missing or uses a placeholder value.");
   }
 
-  if (isWeakOrPlaceholderSecret(source.BREVO_API_KEY, 16)) {
-    errors.push("BREVO_API_KEY is missing or uses a placeholder value.");
-  }
-  if (trimStr(source.EMAIL_NOTIFICATIONS_ENABLED).toLowerCase() === "false") {
-    warnings.push("EMAIL_NOTIFICATIONS_ENABLED is set to false; scheduling emails will not dispatch.");
+  const emailEnabledRaw = trimStr(source.EMAIL_NOTIFICATIONS_ENABLED).toLowerCase();
+  if (emailEnabledRaw === "false") {
+    warnings.push("EMAIL_NOTIFICATIONS_ENABLED is set to false; scheduling emails will be skipped/disabled.");
+  } else {
+    if (emailEnabledRaw !== "true") {
+      errors.push('EMAIL_NOTIFICATIONS_ENABLED must be set to "true" (or "false" to disable) in production.');
+    }
+
+    const smtpHost = trimStr(source.SMTP_HOST);
+    if (
+      !smtpHost ||
+      isWeakOrPlaceholderSecret(smtpHost, 4) ||
+      isLocalHostname(smtpHost) ||
+      !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(smtpHost) ||
+      /brevo\.com/i.test(smtpHost)
+    ) {
+      errors.push("SMTP_HOST is missing, uses a placeholder/local host, or is not a valid production SMTP hostname.");
+    }
+
+    const smtpPortRaw = trimStr(source.SMTP_PORT);
+    const smtpPort = Number.parseInt(smtpPortRaw, 10);
+    if (!/^\d+$/.test(smtpPortRaw) || smtpPort < 1 || smtpPort > 65535) {
+      errors.push("SMTP_PORT must be a valid TCP port (e.g. 465 or 587).");
+    } else if (smtpPort === 25) {
+      errors.push("SMTP_PORT=25 is insecure in production; use 465 (implicit TLS) or 587 (STARTTLS).");
+    }
+
+    const smtpSecureRaw = trimStr(source.SMTP_SECURE).toLowerCase();
+    if (smtpSecureRaw !== "true" && smtpSecureRaw !== "false") {
+      errors.push('SMTP_SECURE must be explicitly "true" (port 465) or "false" (port 587 STARTTLS).');
+    }
+
+    const requireTlsRaw = trimStr(source.SMTP_REQUIRE_TLS).toLowerCase();
+    if (requireTlsRaw === "false") {
+      errors.push("SMTP_REQUIRE_TLS must not be disabled (false) in production.");
+    }
+
+    if (smtpPort === 465 && smtpSecureRaw !== "true") {
+      errors.push("SMTP_PORT=465 requires SMTP_SECURE=true (implicit TLS).");
+    } else if (smtpPort === 587 && smtpSecureRaw !== "false") {
+      errors.push("SMTP_PORT=587 requires SMTP_SECURE=false (STARTTLS upgrade with SMTP_REQUIRE_TLS=true).");
+    }
+
+    const smtpUser = trimStr(source.SMTP_USER);
+    if (!smtpUser || isWeakOrPlaceholderSecret(smtpUser, 5) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(smtpUser)) {
+      errors.push("SMTP_USER must be configured with the authenticated SMTP mailbox address.");
+    }
+
+    if (isWeakOrPlaceholderSecret(source.SMTP_PASS, 8)) {
+      errors.push("SMTP_PASS is missing, too weak, or uses a placeholder value.");
+    }
+
+    if (trimStr(source.EMAIL_FROM_ADDRESS).toLowerCase() !== "harsh@harshsharma.org") {
+      errors.push("EMAIL_FROM_ADDRESS must be set to harsh@harshsharma.org in production.");
+    }
+
+    if (trimStr(source.EMAIL_REPLY_TO).toLowerCase() !== "harsh@harshsharma.org") {
+      errors.push("EMAIL_REPLY_TO must be set to harsh@harshsharma.org in production.");
+    }
+
+    if (trimStr(source.EMAIL_FROM_NAME) !== "Yugam") {
+      errors.push('EMAIL_FROM_NAME must be set to "Yugam" in production.');
+    }
   }
 
   // 6. CORS / Single Frontend origin & Codebox sandbox URL + token

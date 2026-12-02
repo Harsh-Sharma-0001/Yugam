@@ -12,6 +12,7 @@
   "scripts": {
     "test": "node --test tests/*.test.js",
     "verify:prod": "node scripts/verify-prod-env.js",
+    "verify:smtp": "node scripts/verify-smtp.js",
     "verify:docker": "node scripts/verify-docker-stack.js"
   },
   "dependencies": {

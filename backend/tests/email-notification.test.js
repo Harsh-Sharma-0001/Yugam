@@ -6,7 +6,11 @@ import {
   formatDateTime,
   renderInterviewNotificationEmail,
 } from "../services/interview/templates/interviewNotification.template.js";
-import { sendViaBrevo } from "../services/interview/services/email.service.js";
+import {
+  createSendViaSmtp,
+  createProcessPendingNotifications,
+  sendViaSmtp,
+} from "../services/interview/services/email.service.js";
 
 after(async () => {
   try {
@@ -119,21 +123,73 @@ describe("1. Email Template Rendering & HTML Sanitization (XSS Prevention)", () 
     assert.ok(rendered.htmlContent.includes("Cancelled due to campus schedule conflict."));
     assert.ok(!rendered.htmlContent.includes("Join Live Interview Room"), "Must not display join room button");
   });
+
+  test("Template regression guard: preserves Obsidian/Emerald branding, IST timing, badge & CTA verbatim", () => {
+    const schedule = {
+      _id: "sched-reg-1",
+      institutionId: "INST_1",
+      collegeName: "NIT Surathkal",
+      section: "A",
+      mode: "live",
+      interviewType: "system_design",
+      role: "Distributed Systems Engineer",
+      trainerName: "Prof. Sharma",
+      scheduledAt: new Date("2026-12-10T09:00:00.000Z"),
+      durationMinutes: 60,
+      instructions: "Review CAP theorem and raft consensus.",
+    };
+
+    const out = renderInterviewNotificationEmail({
+      notificationType: "INTERVIEW_SCHEDULED",
+      schedule,
+      recipientName: "Aarav Verma",
+      frontendUrl: "https://app.yugam.io",
+      timeZone: "Asia/Kolkata",
+    });
+
+    assert.equal(
+      out.subject,
+      "[Yugam] New Live Faculty Interview: Distributed Systems Engineer on 10 December 2026, 2:30 pm IST"
+    );
+    assert.ok(out.htmlContent.includes("background-color: #111318;"));
+    assert.ok(out.htmlContent.includes("background-color: #10B981;"));
+    assert.ok(out.htmlContent.includes("Dear <strong>Aarav Verma</strong>"));
+    assert.ok(out.htmlContent.includes("NIT Surathkal (Section A)"));
+    assert.ok(out.htmlContent.includes("https://app.yugam.io/dashboard"));
+    assert.ok(out.htmlContent.includes("Open Yugam Dashboard"));
+    assert.ok(out.textContent.includes("Hello Aarav Verma,"));
+    assert.ok(out.textContent.includes("Open your dashboard to view the room or session:\nhttps://app.yugam.io/dashboard"));
+  });
 });
 
-describe("2. Brevo HTTP API Dispatch Validation (sendViaBrevo)", () => {
-  const originalFetch = globalThis.fetch;
+describe("2. Authenticated Domain SMTP Dispatch Validation (sendViaSmtp)", () => {
   const originalEnv = { ...process.env };
 
   after(() => {
-    globalThis.fetch = originalFetch;
-    process.env = originalEnv;
+    process.env = { ...originalEnv };
   });
+
+  const setSmtpEnv = (overrides = {}) => {
+    process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
+    process.env.EMAIL_FROM_NAME = "Yugam";
+    process.env.EMAIL_FROM_ADDRESS = "harsh@harshsharma.org";
+    process.env.EMAIL_REPLY_TO = "harsh@harshsharma.org";
+    process.env.SMTP_HOST = "mail.fixture.invalid";
+    process.env.SMTP_PORT = "587";
+    process.env.SMTP_SECURE = "false";
+    process.env.SMTP_REQUIRE_TLS = "true";
+    process.env.SMTP_USER = "harsh@harshsharma.org";
+    process.env.SMTP_PASS = "synthetic_mailbox_secret_2026";
+    process.env.SMTP_CONNECTION_TIMEOUT_MS = "10000";
+    process.env.SMTP_GREETING_TIMEOUT_MS = "10000";
+    process.env.SMTP_SOCKET_TIMEOUT_MS = "30000";
+    Object.assign(process.env, overrides);
+  };
 
   test("Rejects missing or invalid recipient email addresses", async () => {
     await assert.rejects(
       async () => {
-        await sendViaBrevo({
+        await sendViaSmtp({
           toEmail: "not-an-email",
           subject: "Test",
           htmlContent: "<p>Test</p>",
@@ -144,7 +200,7 @@ describe("2. Brevo HTTP API Dispatch Validation (sendViaBrevo)", () => {
 
     await assert.rejects(
       async () => {
-        await sendViaBrevo({
+        await sendViaSmtp({
           toEmail: "",
           subject: "Test",
           htmlContent: "<p>Test</p>",
@@ -154,17 +210,18 @@ describe("2. Brevo HTTP API Dispatch Validation (sendViaBrevo)", () => {
     );
   });
 
-  test("Gracefully skips dispatch when EMAIL_NOTIFICATIONS_ENABLED is not 'true'", async () => {
-    process.env.EMAIL_NOTIFICATIONS_ENABLED = "false";
-    delete process.env.BREVO_API_KEY;
+  test("Gracefully skips dispatch when EMAIL_NOTIFICATIONS_ENABLED is not 'true' without invoking SMTP", async () => {
+    setSmtpEnv({ EMAIL_NOTIFICATIONS_ENABLED: "false", SMTP_PASS: "" });
 
-    let fetchCalled = false;
-    globalThis.fetch = async () => {
-      fetchCalled = true;
-      return { ok: true, json: async () => ({}) };
-    };
+    let transportCreated = false;
+    const smtpSender = createSendViaSmtp({
+      createTransportFn: () => {
+        transportCreated = true;
+        return { sendMail: async () => ({}) };
+      },
+    });
 
-    const result = await sendViaBrevo({
+    const result = await smtpSender({
       toEmail: "student@college.edu",
       subject: "Test Subject",
       htmlContent: "<p>Content</p>",
@@ -172,14 +229,14 @@ describe("2. Brevo HTTP API Dispatch Validation (sendViaBrevo)", () => {
 
     assert.equal(result.success, true);
     assert.equal(result.skipped, true);
-    assert.equal(fetchCalled, false, "Must not invoke external Brevo API when disabled");
+    assert.equal(result.messageId, "MOCK_DISPATCH_SMTP_SKIPPED");
+    assert.equal(transportCreated, false, "Must not invoke SMTP transport when disabled");
   });
 
-  test("Gracefully skips dispatch when BREVO_API_KEY is missing", async () => {
-    process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
-    delete process.env.BREVO_API_KEY;
+  test("Gracefully skips dispatch when SMTP credentials/host are incomplete", async () => {
+    setSmtpEnv({ EMAIL_NOTIFICATIONS_ENABLED: "true", SMTP_HOST: "", SMTP_PASS: "" });
 
-    const result = await sendViaBrevo({
+    const result = await sendViaSmtp({
       toEmail: "student@college.edu",
       subject: "Test Subject",
       htmlContent: "<p>Content</p>",
@@ -189,66 +246,145 @@ describe("2. Brevo HTTP API Dispatch Validation (sendViaBrevo)", () => {
     assert.equal(result.skipped, true);
   });
 
-  test("Dispatches HTTP POST to Brevo API with valid payload and headers", async () => {
-    process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
-    process.env.BREVO_API_KEY = "xkeysib-mock-test-key-12345";
-    process.env.EMAIL_FROM_ADDRESS = "notifications@yugam.io";
-    process.env.EMAIL_FROM_NAME = "Yugam Platform";
+  test("Dispatches authenticated SMTP (STARTTLS 587 & implicit TLS 465) with harsh@harshsharma.org and unchanged template content", async () => {
+    setSmtpEnv();
 
-    let interceptedUrl = null;
-    let interceptedOptions = null;
+    let capturedTransportConfig = null;
+    let capturedMail = null;
 
-    globalThis.fetch = async (url, options) => {
-      interceptedUrl = url;
-      interceptedOptions = options;
-      return {
-        ok: true,
-        status: 201,
-        json: async () => ({ messageId: "<20261120.brevo.test@smtp-relay.brevo.com>" }),
-      };
-    };
+    const smtpSender = createSendViaSmtp({
+      createTransportFn: (config) => {
+        capturedTransportConfig = config;
+        return {
+          async sendMail(mail) {
+            capturedMail = mail;
+            return {
+              messageId: "<smtp-accepted-2026@harshsharma.org>",
+              accepted: ["harsh@college.edu"],
+              rejected: [],
+            };
+          },
+          close() {},
+        };
+      },
+    });
 
-    const result = await sendViaBrevo({
+    const rendered = renderInterviewNotificationEmail({
+      notificationType: "INTERVIEW_SCHEDULED",
+      schedule: {
+        _id: "sched-smtp-1",
+        mode: "live",
+        role: "Platform Engineer",
+        trainerName: "Faculty",
+        scheduledAt: new Date("2026-12-01T10:00:00.000Z"),
+      },
+      recipientName: "Harsh Sharma",
+    });
+
+    const result = await smtpSender({
       toEmail: "harsh@college.edu",
       toName: "Harsh Sharma",
-      subject: "Interview Scheduled",
-      htmlContent: "<h1>Your Interview</h1>",
-      textContent: "Your Interview",
+      subject: rendered.subject,
+      htmlContent: rendered.htmlContent,
+      textContent: rendered.textContent,
+      idempotencyKey: "sched-smtp-1:INTERVIEW_SCHEDULED:1",
     });
 
     assert.equal(result.success, true);
-    assert.equal(result.messageId, "<20261120.brevo.test@smtp-relay.brevo.com>");
-    assert.equal(interceptedUrl, "https://api.brevo.com/v3/smtp/email");
-    assert.equal(interceptedOptions.headers["api-key"], "xkeysib-mock-test-key-12345");
-    assert.equal(interceptedOptions.headers["Content-Type"], "application/json");
+    assert.equal(result.messageId, "<smtp-accepted-2026@harshsharma.org>");
 
-    const sentBody = JSON.parse(interceptedOptions.body);
-    assert.equal(sentBody.sender.email, "notifications@yugam.io");
-    assert.equal(sentBody.sender.name, "Yugam Platform");
-    assert.equal(sentBody.to[0].email, "harsh@college.edu");
-    assert.equal(sentBody.to[0].name, "Harsh Sharma");
-    assert.equal(sentBody.subject, "Interview Scheduled");
+    // Verify secure STARTTLS 587 configuration + strict certificate verification
+    assert.equal(capturedTransportConfig.host, "mail.fixture.invalid");
+    assert.equal(capturedTransportConfig.port, 587);
+    assert.equal(capturedTransportConfig.secure, false);
+    assert.equal(capturedTransportConfig.requireTLS, true);
+    assert.equal(capturedTransportConfig.tls.rejectUnauthorized, true);
+    assert.equal(capturedTransportConfig.auth.user, "harsh@harshsharma.org");
+    assert.equal(capturedTransportConfig.connectionTimeout, 10000);
+    assert.equal(capturedTransportConfig.greetingTimeout, 10000);
+    assert.equal(capturedTransportConfig.socketTimeout, 30000);
+
+    // Verify sender, replyTo, recipient, and byte-identical template payloads
+    assert.deepEqual(capturedMail.from, { name: "Yugam", address: "harsh@harshsharma.org" });
+    assert.equal(capturedMail.replyTo, "harsh@harshsharma.org");
+    assert.deepEqual(capturedMail.to, { name: "Harsh Sharma", address: "harsh@college.edu" });
+    assert.equal(capturedMail.subject, rendered.subject);
+    assert.equal(capturedMail.html, rendered.htmlContent);
+    assert.equal(capturedMail.text, rendered.textContent);
+
+    // Also verify implicit TLS 465 mode
+    setSmtpEnv({ SMTP_PORT: "465", SMTP_SECURE: "true" });
+    let captured465Config = null;
+    const smtp465 = createSendViaSmtp({
+      createTransportFn: (config) => {
+        captured465Config = config;
+        return {
+          sendMail: async () => ({
+            messageId: "<465-ok@harshsharma.org>",
+            accepted: ["harsh@college.edu"],
+            rejected: [],
+          }),
+          close() {},
+        };
+      },
+    });
+    await smtp465({
+      toEmail: "harsh@college.edu",
+      subject: rendered.subject,
+      htmlContent: rendered.htmlContent,
+      textContent: rendered.textContent,
+    });
+    assert.equal(captured465Config.port, 465);
+    assert.equal(captured465Config.secure, true);
+    assert.equal(captured465Config.tls.rejectUnauthorized, true);
   });
 
-  test("Throws descriptive error when Brevo API responds with HTTP 4xx or 5xx", async () => {
-    process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
-    process.env.BREVO_API_KEY = "xkeysib-invalid-key";
+  test("Rejects SMTP response when recipient is rejected and throws non-ambiguous EAUTH errors without marking sent", async () => {
+    setSmtpEnv();
 
-    globalThis.fetch = async () => ({
-      ok: false,
-      status: 401,
-      json: async () => ({ code: "unauthorized", message: "Key not found in account" }),
+    const rejectedSender = createSendViaSmtp({
+      createTransportFn: () => ({
+        sendMail: async () => ({
+          messageId: "<partial@harshsharma.org>",
+          accepted: [],
+          rejected: ["student@college.edu"],
+        }),
+        close() {},
+      }),
     });
 
     await assert.rejects(
       async () => {
-        await sendViaBrevo({
+        await rejectedSender({
           toEmail: "student@college.edu",
           subject: "Test",
           htmlContent: "<p>Test</p>",
         });
       },
-      /Brevo API error \(401\): Key not found in account/
+      (err) => err.code === "SMTP_RECIPIENT_REJECTED" && err.isAmbiguousDelivery === false
+    );
+
+    const authErrorSender = createSendViaSmtp({
+      createTransportFn: () => ({
+        sendMail: async () => {
+          const err = new Error("Invalid login: 535 Authentication credentials invalid");
+          err.code = "EAUTH";
+          err.responseCode = 535;
+          throw err;
+        },
+        close() {},
+      }),
+    });
+
+    await assert.rejects(
+      async () => {
+        await authErrorSender({
+          toEmail: "student@college.edu",
+          subject: "Test",
+          htmlContent: "<p>Test</p>",
+        });
+      },
+      (err) => err.code === "EAUTH" && err.isAmbiguousDelivery === false
     );
   });
 });
@@ -396,79 +532,173 @@ describe("4. Non-Blocking Scheduling Guarantee & Exponential Backoff Retry Logic
     assert.equal(job.status, "sending");
     assert.equal(job.attemptCount, 1);
 
-    // Simulate successful dispatch
+    // Simulate successful SMTP acceptance
     job.status = "sent";
-    job.providerMessageId = "<brevo-success-message-id>";
+    job.providerMessageId = "<smtp-accepted-message-id@harshsharma.org>";
     job.sentAt = new Date();
 
     assert.equal(job.status, "sent");
-    assert.ok(job.providerMessageId.startsWith("<brevo"));
+    assert.ok(job.providerMessageId.startsWith("<smtp-"));
     assert.ok(job.sentAt instanceof Date);
   });
 });
 
-describe("5. Diagnostic Delivery Logging & Student Email Resolution Fallback", () => {
-  const originalFetch = globalThis.fetch;
+describe("5. Diagnostic Delivery Logging, Ambiguous SMTP Handling & Student Email Resolution", () => {
   const originalEnv = { ...process.env };
   const originalWarn = console.warn;
   const originalLog = console.log;
   const originalError = console.error;
 
   after(() => {
-    globalThis.fetch = originalFetch;
-    process.env = originalEnv;
+    process.env = { ...originalEnv };
     console.warn = originalWarn;
     console.log = originalLog;
     console.error = originalError;
   });
 
-  test("Logs '[EmailService] Skipped' when disabled or BREVO_API_KEY is unset without leaking secrets", async () => {
+  test("Logs '[EmailService] Skipped' when disabled or SMTP config incomplete without leaking secrets", async () => {
     process.env.EMAIL_NOTIFICATIONS_ENABLED = "false";
-    delete process.env.BREVO_API_KEY;
+    delete process.env.SMTP_PASS;
 
     let warnMsg = "";
     console.warn = (...args) => {
       warnMsg = args.join(" ");
     };
 
-    await sendViaBrevo({
+    await sendViaSmtp({
       toEmail: "candidate@college.edu",
       subject: "Test",
       htmlContent: "<p>Test</p>",
     });
 
-    assert.ok(warnMsg.includes("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or BREVO_API_KEY not set"));
-    assert.ok(!warnMsg.includes("key"), "Must not leak API keys");
+    assert.ok(warnMsg.includes("[EmailService] Skipped: EMAIL_NOTIFICATIONS_ENABLED or SMTP configuration incomplete"));
+    assert.ok(!warnMsg.includes("secret"), "Must not leak credentials");
   });
 
-  test("Logs '[EmailService] Delivery failed with HTTP' and sanitizes raw PII from console.error", async () => {
+  test("Logs structured sanitized error on SMTP failure without leaking mailbox password or student email PII", async () => {
     process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
-    process.env.BREVO_API_KEY = "test-brevo-key";
+    process.env.EMAIL_FROM_NAME = "Yugam";
+    process.env.EMAIL_FROM_ADDRESS = "harsh@harshsharma.org";
+    process.env.EMAIL_REPLY_TO = "harsh@harshsharma.org";
+    process.env.SMTP_HOST = "mail.fixture.invalid";
+    process.env.SMTP_PORT = "587";
+    process.env.SMTP_SECURE = "false";
+    process.env.SMTP_USER = "harsh@harshsharma.org";
+    process.env.SMTP_PASS = "super-secret-smtp-pass-999";
 
     let errorMsg = "";
     console.error = (...args) => {
       errorMsg = args.join(" ");
     };
 
-    globalThis.fetch = async () => ({
-      ok: false,
-      status: 402,
-      json: async () => ({ message: "Payment required: credit quota exhausted" }),
+    const failingSmtp = createSendViaSmtp({
+      createTransportFn: () => ({
+        sendMail: async () => {
+          throw new Error("Mailbox temporary failure for student@college.edu");
+        },
+        close() {},
+      }),
     });
 
     await assert.rejects(
       async () => {
-        await sendViaBrevo({
+        await failingSmtp({
           toEmail: "student@college.edu",
           subject: "Test Subject",
           htmlContent: "<p>Test</p>",
         });
       },
-      /credit quota exhausted/
+      /Mailbox temporary failure/
     );
 
-    assert.ok(errorMsg.includes("[EmailService] Delivery failed with HTTP 402"));
-    assert.ok(!errorMsg.includes("student@college.edu"), "Must not leak student email PII to terminal");
+    assert.ok(!errorMsg.includes("super-secret-smtp-pass-999"), "Must NEVER leak SMTP password");
+    assert.ok(!errorMsg.includes("student@college.edu"), "Must redact student email PII from structured error logs");
+  });
+
+  test("Worker handles definite EAUTH rejection -> 'failed' and ambiguous DATA timeout -> 'delivery_uncertain'", async () => {
+    const makeWorkerModel = (doc) => ({
+      find() {
+        return {
+          sort() {
+            return {
+              limit: async () => [{ ...doc }],
+            };
+          },
+        };
+      },
+      async findOneAndUpdate(filter, update) {
+        if (filter.claimToken && doc.claimToken !== filter.claimToken) return null;
+        if (update.$set) Object.assign(doc, update.$set);
+        if (update.$inc) doc.attemptCount += update.$inc.attemptCount;
+        return { ...doc };
+      },
+    });
+
+    const authFailJob = {
+      _id: "smtp-eauth-1",
+      idempotencyKey: "sched-a:1",
+      status: "pending",
+      attemptCount: 0,
+      maxAttempts: 3,
+      nextRetryAt: new Date(Date.now() - 1000),
+      recipientEmail: "stu@college.edu",
+      recipientName: "Stu",
+      recipientVerified: true,
+      notificationType: "INTERVIEW_SCHEDULED",
+      payload: { role: "SDE", scheduledAt: new Date() },
+    };
+
+    process.env.EMAIL_NOTIFICATIONS_ENABLED = "true";
+    process.env.SMTP_HOST = "mail.fixture.invalid";
+    process.env.SMTP_PORT = "587";
+    process.env.SMTP_SECURE = "false";
+    process.env.SMTP_USER = "harsh@harshsharma.org";
+    process.env.SMTP_PASS = "synthetic_smtp_pass_1234";
+
+    const workerEauth = createProcessPendingNotifications({
+      EmailNotificationModel: makeWorkerModel(authFailJob),
+      sendEmailFn: createSendViaSmtp({
+        createTransportFn: () => ({
+          sendMail: async () => {
+            const e = new Error("535 Authentication failed");
+            e.code = "EAUTH";
+            e.responseCode = 535;
+            throw e;
+          },
+          close() {},
+        }),
+      }),
+    });
+    const res1 = await workerEauth();
+    assert.equal(res1.failed, 1);
+    assert.equal(res1.succeeded, 0);
+    assert.equal(authFailJob.status, "failed");
+
+    const dataTimeoutJob = {
+      ...authFailJob,
+      _id: "smtp-data-timeout-1",
+      idempotencyKey: "sched-b:1",
+      status: "pending",
+      attemptCount: 0,
+    };
+
+    const workerDataTimeout = createProcessPendingNotifications({
+      EmailNotificationModel: makeWorkerModel(dataTimeoutJob),
+      sendEmailFn: createSendViaSmtp({
+        createTransportFn: () => ({
+          sendMail: async () => {
+            const e = new Error("Socket timeout waiting for DATA response");
+            e.code = "ETIMEDOUT";
+            e.command = "DATA";
+            throw e;
+          },
+          close() {},
+        }),
+      }),
+    });
+    const res2 = await workerDataTimeout();
+    assert.equal(res2.failed, 1);
+    assert.equal(dataTimeoutJob.status, "delivery_uncertain");
   });
 
   test("Renders student's actual college name and replaces DEFAULT_COLLEGE in email table and footer", () => {
