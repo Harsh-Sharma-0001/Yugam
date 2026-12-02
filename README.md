@@ -11,7 +11,8 @@
 [![Backend](https://img.shields.io/badge/Backend-Node.js%2020%20%7C%20Express%205-green.svg)](#-microservices-deep-dive)
 [![Real-Time](https://img.shields.io/badge/Real--Time-WebRTC%20%7C%20Socket.IO-yellow.svg)](#yugam-live-studio-candidate--interviewer-views)
 [![Notifications](https://img.shields.io/badge/Notifications-Brevo%20Transactional%20Email-0B996F.svg)](#-automated-institutional-email-notifications-brevo-api)
-[![Testing](https://img.shields.io/badge/Tests-130%2F130%20Passing%20(45%20Suites)-brightgreen.svg)](#-automated-testing-suite-130-tests--45-suites)
+[![Testing](https://img.shields.io/badge/Tests-183%20Backend%20%7C%203%20Frontend%20Passing-brightgreen.svg)](#-automated-testing-suite-183-backend--3-frontend-tests)
+[![Operations](https://img.shields.io/badge/Runbook-OPERATIONS.md-111827.svg)](./OPERATIONS.md)
 [![AI Orchestration](https://img.shields.io/badge/AI%20Orchestration-LangChain%20%7C%20LangGraph%20%7C%20Groq%20Llama%203.3%2070B-orange.svg)](#ai-interview--anti-gibberish-proctor-engine)
 [![Database & Cache](https://img.shields.io/badge/Storage-MongoDB%20Atlas%20%7C%20Redis-red.svg)](#-data-storage--redis-caching)
 [![Payments](https://img.shields.io/badge/Payments-Razorpay-02042B.svg)](#6-billing--subscription-service-port-8005)
@@ -70,7 +71,8 @@
   - [5. Roadmap & Resource Service (`roadmap` :8004)](#5-roadmap--resource-service-port-8004)
   - [6. Billing & Subscription Service (`billing` :8005)](#6-billing--subscription-service-port-8005)
   - [7. Isolated Code Execution Engine (`codebox` :3000)](#7-isolated-code-execution-engine-port-3000)
-- [Automated Testing Suite (130 Tests / 45 Suites)](#-automated-testing-suite-130-tests--45-suites)
+- [Automated Testing Suite (183 Backend / 3 Frontend Tests)](#-automated-testing-suite-183-backend--3-frontend-tests)
+- [Production Operations & Incident Recovery](./OPERATIONS.md)
 - [Frontend Client & Design System](#-frontend-client--design-system)
 - [Token & Coin Economics](#-token--coin-economics)
 - [API Reference Guide](#-api-reference-guide)
@@ -456,17 +458,23 @@ stateDiagram-v2
 - **Resilient Fallback**: Gracefully detects peer connectivity across single-machine testing tabs, restrictive NATs, and active WebRTC media negotiations.
 
 ### 5. PII Redaction & Modernized Database Driver
-- **Sanitized Logging**: Dotenv banners suppressed via `{ quiet: true }`. Raw student email addresses, ObjectIds, and auth tokens are stripped from server logs.
+- **Sanitized Logging**: Dotenv banners suppressed via `{ quiet: true }`. Raw student email addresses, ObjectIds, and auth tokens are stripped from server logs, alongside structured `X-Request-Id` correlation.
 - **Modern Mongoose Driver**: Replaced deprecated `{ new: true }` with `{ returnDocument: 'after' }` across all `findOneAndUpdate` operations.
+
+### 6. Production Hardening & Horizontal Scaling
+- **Payment Integrity & Idempotency**: Server-side Razorpay capture validation (`payments.fetch()`), HMAC-verified signed webhooks, idempotent Auth wallet crediting, and pending order reconcilers (`<24h` and `>24h`).
+- **Fenced AI Reservations & Retries**: Persistent `CoinReservation` leases with monotonic `fencingToken` guards and client-supplied `Idempotency-Key` reuse across Resume & Roadmap synthesis.
+- **Multi-Replica Live Studio & TURN Security**: Horizontal Socket.IO scaling via `@socket.io/redis-adapter`, sequence-guarded workspace flushes, ephemeral HMAC-SHA1 TURN credentials, mandatory production Redis auth, and automated pre-flight env validation (`verify:prod`). See [OPERATIONS.md](./OPERATIONS.md) for deployment topology and incident runbooks.
 
 ---
 
-## 🔬 Automated Testing Suite (130 Tests / 45 Suites)
+## 🔬 Automated Testing Suite (183 Backend / 3 Frontend Tests)
 
-The backend microservices ecosystem includes an automated native test suite (`node:test` + `node:assert/strict`) verifying security, authorization, anti-gibberish proctoring, email notifications, and data integrity:
+The repository includes an automated backend suite (`node:test` + `node:assert/strict` — **183 tests across 65 suites**) and a frontend unit suite (**Vitest + Testing Library — 3 tests**), verifying security, financial atomicity, concurrency fencing, Live Studio workflows, and production smoke E2E regressions:
 
 ```bash
 npm test --prefix backend
+npm test --prefix frontend
 ```
 
 ```text
@@ -564,11 +572,14 @@ ok 40 - 27. Non-Blocking Scheduling Guarantee & Exponential Backoff Retry Logic
 ok 41 - 28. Diagnostic Delivery Logging & Student Email Resolution Fallback
 
 1..45
-# tests 130
-# suites 45
-# pass 130
+# ...plus Production Hardening Phases 1–5 & Multi-Service Smoke E2E suites
+# tests 183
+# suites 65
+# pass 183
 # fail 0
 ```
+
+> Additionally, `npm test --prefix frontend` executes the Vitest suite (`3/3` passing, verifying Error Boundaries, client `Idempotency-Key` retry persistence, and WebRTC cleanup guards).
 
 ---
 
@@ -729,14 +740,20 @@ MONGODB_URL_INTERVIEW="mongodb+srv://<username>:<password>@cluster.mongodb.net/i
 MONGODB_URL_ROADMAP="mongodb+srv://<username>:<password>@cluster.mongodb.net/Roadmap"
 MONGODB_URL_BILLING="mongodb+srv://<username>:<password>@cluster.mongodb.net/Billing"
 
+REDIS_PASSWORD="strong_redis_password"
+REQUIRE_MONGO_TRANSACTIONS=true
+
 GROQ_API_KEY="gsk_..."
 YOUTUBE_API_KEY="AIzaSy..."
-RAZORPAY_KEY_ID="rzp_test_..."
+RAZORPAY_KEY_ID="rzp_live_..."
 RAZORPAY_KEY_SECRET="jrdE..."
+RAZORPAY_WEBHOOK_SECRET="your_razorpay_webhook_secret"
 
-CODEBOX_URL="http://host.docker.internal:3000"
+CODEBOX_URL="https://codebox.yourdomain.com"
 CODEBOX_AUTH_TOKEN="your_codebox_token"
-FRONTEND_URL="http://localhost:5173"
+FRONTEND_URL="https://app.yourdomain.com"
+TURN_URLS="turn:turn.yourdomain.com:3478,turns:turn.yourdomain.com:5349"
+TURN_STATIC_SECRET="your_turn_hmac_secret"
 
 # Brevo Transactional Email Notifications
 EMAIL_NOTIFICATIONS_ENABLED=true
@@ -820,19 +837,27 @@ docker compose -f backend/docker-compose.yml logs -f
 
 ## 🚦 CI/CD Pipeline & Syntax Verification
 
-The repository enforces strict verification gates across both backend and frontend:
+The repository enforces strict verification gates across both backend and frontend (see [OPERATIONS.md](./OPERATIONS.md) for pre-flight release & recovery steps):
 
-### 1. Backend Syntax & Security Regression Gate
+### 1. Backend Pre-Flight, Syntax & Security Regression Gate
 ```bash
-# 1. Syntax check all backend JavaScript files
+# 1. Pre-flight production environment validation
+npm run verify:prod --prefix backend
+
+# 2. Syntax check all backend JavaScript files
 find backend -name "*.js" -not -path "*/node_modules/*" -exec node --check {} +
 
-# 2. Run full backend test suite (130 tests / 45 suites)
+# 3. Validate Docker Compose stack definition
+docker compose -f backend/docker-compose.yml config -q
+
+# 4. Run full backend test & E2E smoke suite (183 tests / 65 suites)
 npm test --prefix backend
 ```
 
-### 2. Frontend Production Build Gate
+### 2. Frontend Test, Lint & Production Build Gate
 ```bash
+npm test --prefix frontend
+npm run lint --prefix frontend
 npm run build --prefix frontend
 ```
 
