@@ -78,7 +78,7 @@ export const revokeAllUserSessions = async (userId, reason = "SESSION_REVOKED", 
       await redisClient.del(...sessionKeys);
     }
 
-    await redisClient.del(`user_sessions:${uid}`, `userSessions:${uid}`);
+    await redisClient.del(`user_sessions:${uid}`, `userSessions:${uid}`, `resume:${uid}`);
 
     if (reason === "ACCOUNT_SUSPENDED") {
       await redisClient.set(`user:suspended:${uid}`, "1", "EX", 60 * 60 * 24 * 7);
@@ -1093,6 +1093,7 @@ export const updateProfile = async (req, res) => {
 
     const sessionId = req.cookies?.session || req.headers["x-session-id"];
     await syncFullUserDataInRedis(user._id, user, sessionId);
+    await redis.del(`resume:${user._id}`).catch(() => {});
 
     return res.status(200).json({
       success: true,

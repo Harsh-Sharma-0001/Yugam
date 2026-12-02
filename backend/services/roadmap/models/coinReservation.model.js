@@ -1,0 +1,65 @@
+import mongoose from "mongoose";
+
+const coinReservationSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: String,
+      required: true,
+      index: true,
+    },
+    feature: {
+      type: String,
+      required: true,
+      default: "ROADMAP_GENERATE",
+    },
+    idempotencyKey: {
+      type: String,
+    },
+    payloadHash: {
+      type: String,
+      default: "",
+    },
+    reservationId: {
+      type: String,
+      required: true,
+      unique: true,
+    },
+    amount: {
+      type: Number,
+      required: true,
+      default: 20,
+    },
+    status: {
+      type: String,
+      enum: ["reserved", "completed", "refunded", "failed"],
+      default: "reserved",
+      index: true,
+    },
+    resourceId: {
+      type: String,
+      default: null,
+    },
+    responseSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    expiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
+    },
+  },
+  { timestamps: true }
+);
+
+coinReservationSchema.index(
+  { userId: 1, feature: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: "string", $gt: "" } },
+  }
+);
+coinReservationSchema.index({ status: 1, createdAt: 1 });
+
+const CoinReservation = mongoose.model("RoadmapCoinReservation", coinReservationSchema);
+
+export default CoinReservation;

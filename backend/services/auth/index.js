@@ -4,6 +4,7 @@ import cookieParser from "cookie-parser";
 import mongoose from "mongoose";
 import { connectDb, verifyMongoTransactionSupport } from "./configs/db.js";
 import authRouter from "./routes/auth.route.js";
+import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 import redis from "../../shared/redis/redis.js";
 
 const app = express();
@@ -25,6 +26,7 @@ app.get("/health", (req, res) => {
 });
 
 app.use("/", authRouter);
+app.use(createSanitizedErrorHandler("auth-service"));
 
 const startServer = async () => {
     try {

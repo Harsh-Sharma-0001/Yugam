@@ -19,6 +19,7 @@ import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
 import redis from "../../shared/redis/redis.js";
 import { initLiveRoomSocket } from "./socket/liveRoom.socket.js";
 import { processPendingNotifications } from "./services/email.service.js";
+import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 
 const app = express();
 const server = http.createServer(app);
@@ -47,6 +48,7 @@ app.get("/health", (req, res) => {
 
 app.use(verifyGatewayOrigin);
 app.use("/", interviewRouter);
+app.use(createSanitizedErrorHandler("interview-service"));
 
 const startServer = async () => {
     try {

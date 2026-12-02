@@ -7,10 +7,25 @@ import morgan from "morgan";
 import cookieParser from "cookie-parser";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import { getCurrentUser } from "./controllers/user.controller.js";
+import { liveHealthHandler, readyHealthHandler } from "./controllers/health.controller.js";
 import { isAuth, optionalAuth } from "./middleware/isAuth.js";
+import { createRateLimiter } from "./middleware/rateLimiter.js";
 import { proxyWithHeaders } from "./utils/proxyWithHeaders.js";
+import { createSanitizedErrorHandler } from "../shared/middleware/errorHandler.js";
 
 const app = express();
+
+// Security headers applied to all gateway responses (Issue 22)
+app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Permissions-Policy", "camera=(self), microphone=(self)");
+    if (process.env.NODE_ENV === "production") {
+        res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    next();
+});
 
 // Sanitize client-supplied role/identity headers to prevent header injection
 app.use((req, res, next) => {
@@ -67,6 +82,10 @@ app.get("/health", (req, res) => {
     });
 });
 
+// Kubernetes/Load-Balancer Liveness & Readiness Probes (Issue 24)
+app.get("/health/live", liveHealthHandler);
+app.get("/health/ready", readyHealthHandler);
+
 // Block public access to internal endpoints
 app.use("/api/auth/add-coins", (req, res) => {
     return res.status(403).json({
@@ -81,6 +100,29 @@ app.use("/api/auth/internal", (req, res) => {
         message: "Forbidden: Direct access to internal endpoints is not permitted.",
     });
 });
+
+// Rate Limiters on sensitive endpoints & general API (Issue 23)
+const authBurstLimiter = createRateLimiter({ prefix: "auth", windowSeconds: 60, maxRequests: 15 });
+const billingCreateLimiter = createRateLimiter({ prefix: "billing-create", windowSeconds: 60, maxRequests: 20 });
+const resumeScoreLimiter = createRateLimiter({ prefix: "resume-score", windowSeconds: 60, maxRequests: 15 });
+const roadmapGenLimiter = createRateLimiter({ prefix: "roadmap-gen", windowSeconds: 60, maxRequests: 15 });
+const codeRunLimiter = createRateLimiter({ prefix: "code-run", windowSeconds: 60, maxRequests: 20 });
+const generalApiLimiter = createRateLimiter({
+    prefix: "api-general",
+    windowSeconds: 60,
+    maxRequests: 120,
+    skipFn: (req) => req.originalUrl?.startsWith("/api/billing/webhook"),
+});
+
+app.use("/api", generalApiLimiter);
+app.use("/api/auth/login", authBurstLimiter);
+app.use("/api/auth/signup", authBurstLimiter);
+app.use("/api/billing/create", billingCreateLimiter);
+app.use("/api/resume/upload", resumeScoreLimiter);
+app.use("/api/resume/score", resumeScoreLimiter);
+app.use("/api/roadmap/generate", roadmapGenLimiter);
+app.use("/api/interview/code/run", codeRunLimiter);
+app.use("/api/interview/code/execute", codeRunLimiter);
 
 // Socket.IO WebSocket and polling proxy to Interview Service
 const socketProxy = createProxyMiddleware({
@@ -99,6 +141,8 @@ app.use("/api/billing", isAuth, proxyWithHeaders(process.env.BILLING_SERVICE_URL
 
 app.get("/api/me", isAuth, getCurrentUser);
 app.get("/api/auth/me", isAuth, getCurrentUser);
+
+app.use(createSanitizedErrorHandler("gateway"));
 
 const server = http.createServer(app);
 server.on("upgrade", (req, socket, head) => {

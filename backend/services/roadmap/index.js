@@ -4,6 +4,8 @@ import mongoose from "mongoose";
 import { connectDB } from "./configs/db.js";
 import roadmapRouter from "./routes/roadmap.route.js";
 import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
+import { reconcileStaleRoadmapReservations } from "./controllers/roadmap.controller.js";
+import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 import redis from "../../shared/redis/redis.js";
 
 const app = express();
@@ -28,6 +30,7 @@ app.get("/health", (req, res) => {
 
 app.use(verifyGatewayOrigin);
 app.use("/", roadmapRouter);
+app.use(createSanitizedErrorHandler("roadmap-service"));
 
 const startServer = async () => {
     try {
@@ -44,6 +47,17 @@ const startServer = async () => {
 
         app.listen(PORT, () => {
             console.log(`Roadmap-service Started on ${PORT}`);
+
+            if (process.env.NODE_ENV !== "test") {
+                const interval = setInterval(async () => {
+                    try {
+                        await reconcileStaleRoadmapReservations();
+                    } catch (err) {
+                        console.warn("Roadmap reservation reconciliation worker warning:", err.message);
+                    }
+                }, 60_000);
+                interval.unref();
+            }
         });
     } catch (error) {
         console.error("Roadmap service startup failed:", error);

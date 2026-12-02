@@ -134,6 +134,7 @@ services:
       - REDIS_URL=redis://redis:6379
       - MONGODB_URL=${MONGODB_URL_ROADMAP:?}
       - AUTH_SERVICE_URL=http://auth:8001
+      - RESUME_SERVICE_URL=http://resume:8002
       - GROQ_API_KEY=${GROQ_API_KEY}
       - YOUTUBE_API_KEY=${YOUTUBE_API_KEY}
       - GATEWAY_INTERNAL_SECRET=${GATEWAY_INTERNAL_SECRET:?}

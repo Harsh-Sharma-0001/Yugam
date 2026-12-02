@@ -16,6 +16,7 @@ export const deductCoins = async ({ userId, action, reservationId = crypto.rando
       reservationId,
       sessionId,
     }),
+    signal: AbortSignal.timeout(10_000),
   });
 
   const data = await response.json().catch(() => ({}));

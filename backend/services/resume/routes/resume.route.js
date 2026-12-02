@@ -1,6 +1,7 @@
 import express from "express";
 
 import {
+  deleteResume,
   getResume,
   getResumeRoles,
   uploadResume,
@@ -18,6 +19,14 @@ resumeRouter.post(
   uploadResume
 );
 
+resumeRouter.post(
+  "/score",
+  upload.single("resume"),
+  uploadResume
+);
+
 resumeRouter.get("/get-resume", getResume);
+resumeRouter.delete("/delete", deleteResume);
+resumeRouter.delete("/", deleteResume);
 
 export default resumeRouter;

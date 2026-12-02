@@ -93,20 +93,28 @@ async function creditCoinsIdempotently({ userId, amount, idempotencyKey, session
     const authServiceUrl = process.env.AUTH_SERVICE_URL || "http://localhost:8001";
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET || "";
 
-    const authRes = await fetchFn(`${authServiceUrl}/add-coins`, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "x-internal-service-key": internalSecret,
-        },
-        body: JSON.stringify({
-            userId: String(userId),
-            amount,
-            idempotencyKey,
-            sessionId: sessionId || undefined,
-        }),
-        signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
-    });
+    let authRes;
+    try {
+        authRes = await fetchFn(`${authServiceUrl}/add-coins`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "x-internal-service-key": internalSecret,
+            },
+            body: JSON.stringify({
+                userId: String(userId),
+                amount,
+                idempotencyKey,
+                sessionId: sessionId || undefined,
+            }),
+            signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
+        });
+    } catch (err) {
+        if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+            err.isTimeout = true;
+        }
+        throw err;
+    }
 
     if (!authRes.ok) {
         const errorText = await authRes.text();
@@ -369,9 +377,12 @@ export function createVerifyPaymentHandler({
             } catch (authError) {
                 console.error("Failed to credit coins in Auth Service:", authError.message);
                 // Leave in "processing" for safe retry or background reconciliation
-                return res.status(502).json({
+                const status = authError?.isTimeout ? 504 : 502;
+                return res.status(status).json({
                     success: false,
-                    message: "Payment processing error with coin credit. Please retry shortly or contact support.",
+                    message: authError?.isTimeout
+                        ? "Coin crediting service timed out. Please retry shortly."
+                        : "Payment processing error with coin credit. Please retry shortly or contact support.",
                 });
             }
 

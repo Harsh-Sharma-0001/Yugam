@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import { connectDB } from "./configs/db.js";
 import billingRouter from "./routes/billing.route.js";
 import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
+import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 import redis from "../../shared/redis/redis.js";
 import { reconcilePendingOrders } from "./controllers/billing.controller.js";
 
@@ -35,6 +36,7 @@ app.get("/health", (req, res) => {
 
 app.use(verifyGatewayOrigin);
 app.use("/", billingRouter);
+app.use(createSanitizedErrorHandler("billing-service"));
 
 const startServer = async () => {
     try {

@@ -29,7 +29,11 @@ const emailNotificationSchema = new mongoose.Schema(
     },
     recipientEmail: {
       type: String,
-      required: true,
+      default: "",
+    },
+    recipientVerified: {
+      type: Boolean,
+      default: true,
     },
     notificationType: {
       type: String,
@@ -42,9 +46,17 @@ const emailNotificationSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "sending", "sent", "failed"],
+      enum: ["pending", "sending", "sent", "failed", "skipped", "disabled"],
       default: "pending",
       index: true,
+    },
+    claimedAt: {
+      type: Date,
+      default: null,
+    },
+    leaseExpiresAt: {
+      type: Date,
+      default: null,
     },
     attemptCount: {
       type: Number,
@@ -78,6 +90,7 @@ const emailNotificationSchema = new mongoose.Schema(
 );
 
 emailNotificationSchema.index({ status: 1, nextRetryAt: 1, attemptCount: 1 });
+emailNotificationSchema.index({ status: 1, leaseExpiresAt: 1 });
 emailNotificationSchema.index({ institutionId: 1, scheduledInterviewId: 1 });
 
 const EmailNotification = mongoose.model("EmailNotification", emailNotificationSchema);
