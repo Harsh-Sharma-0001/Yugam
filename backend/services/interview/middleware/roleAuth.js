@@ -13,6 +13,10 @@ export const requireRole = (...allowedRoles) => {
       let userId = req.headers["x-user-id"];
       let role = req.headers["x-user-role"];
       let institutionId = req.headers["x-institution-id"];
+      let isSuspended =
+        req.headers["x-user-suspended"] === "true" ||
+        req.user?.isSuspended === true ||
+        req.user?.status === "suspended";
       const gatewaySecret = req.headers["x-gateway-secret"];
 
       const isGatewayTrusted =
@@ -40,6 +44,10 @@ export const requireRole = (...allowedRoles) => {
         userId = sessionData.userId;
         role = sessionData.role || "student";
         institutionId = sessionData.institutionId || "DEFAULT_COLLEGE";
+        isSuspended =
+          isSuspended ||
+          sessionData.isSuspended === true ||
+          sessionData.status === "suspended";
         req.userName = sessionData.name || "User";
         req.userSection = sessionData.profile?.section || "";
       }
@@ -49,6 +57,23 @@ export const requireRole = (...allowedRoles) => {
           success: false,
           message: "Unauthorized: Invalid identity.",
         });
+      }
+
+      if (isSuspended) {
+        return res.status(403).json({
+          success: false,
+          message: "Account suspended: Access denied.",
+        });
+      }
+
+      if (redis.status === "ready" || Object.prototype.hasOwnProperty.call(redis, "get")) {
+        const suspendedFlag = await redis.get(`user:suspended:${userId}`);
+        if (suspendedFlag) {
+          return res.status(403).json({
+            success: false,
+            message: "Account suspended: Access denied.",
+          });
+        }
       }
 
       req.userId = String(userId);

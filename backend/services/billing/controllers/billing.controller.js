@@ -1,8 +1,6 @@
+import crypto from "crypto";
 import razorpay from "../configs/razorpay.js";
 import Billing from "../models/billing.model.js";
-import crypto from "crypto"
-
-
 
 const PLANS = {
     starter: {
@@ -11,11 +9,158 @@ const PLANS = {
     },
 };
 
+const RAZORPAY_TIMEOUT_MS = 10_000;
+const STALE_LOCK_WINDOW_MS = 30_000;
+
+/**
+ * Wraps an asynchronous call with a clean timeout that always clears its timer.
+ */
+async function withTimeout(promiseFactory, timeoutMs = RAZORPAY_TIMEOUT_MS, label = "Operation") {
+    let timer;
+    try {
+        return await Promise.race([
+            promiseFactory(),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+/**
+ * Constant-time hex signature comparison.
+ */
+function timingSafeEqualHex(expectedHex, providedHex) {
+    if (!expectedHex || !providedHex || typeof expectedHex !== "string" || typeof providedHex !== "string") {
+        return false;
+    }
+    const a = Buffer.from(expectedHex, "utf8");
+    const b = Buffer.from(providedHex, "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Validates an authoritative Razorpay payment entity against a local Billing order.
+ */
+export function validateCapturedPayment(payment, order) {
+    if (!payment || typeof payment !== "object") {
+        return { valid: false, terminalFailure: false, reason: "Missing authoritative payment details from Razorpay." };
+    }
+
+    if (payment.order_id !== order.razorpayOrderId) {
+        return { valid: false, terminalFailure: false, reason: "Payment order_id mismatch." };
+    }
+
+    if (String(payment.currency || "").toUpperCase() !== "INR") {
+        return { valid: false, terminalFailure: false, reason: `Unsupported payment currency: ${payment.currency}` };
+    }
+
+    const expectedAmountPaise = Math.round(Number(order.amountInr ?? order.amount) * 100);
+    if (Number(payment.amount) !== expectedAmountPaise) {
+        return {
+            valid: false,
+            terminalFailure: false,
+            reason: `Payment amount mismatch (expected ${expectedAmountPaise} paise, got ${payment.amount}).`,
+        };
+    }
+
+    if (payment.status === "failed") {
+        return {
+            valid: false,
+            terminalFailure: true,
+            reason: payment.error_description || payment.error_reason || "Payment failed at Razorpay.",
+        };
+    }
+
+    if (payment.status !== "captured") {
+        return {
+            valid: false,
+            terminalFailure: false,
+            reason: `Payment not captured yet (status: ${payment.status}). Coins are only credited after capture.`,
+        };
+    }
+
+    return { valid: true };
+}
+
+/**
+ * Credits coins idempotently via the internal Auth Service endpoint.
+ */
+async function creditCoinsIdempotently({ userId, amount, idempotencyKey, sessionId, fetchFn = globalThis.fetch }) {
+    const authServiceUrl = process.env.AUTH_SERVICE_URL || "http://localhost:8001";
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || "";
+
+    const authRes = await fetchFn(`${authServiceUrl}/add-coins`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "x-internal-service-key": internalSecret,
+        },
+        body: JSON.stringify({
+            userId: String(userId),
+            amount,
+            idempotencyKey,
+            sessionId: sessionId || undefined,
+        }),
+        signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
+    });
+
+    if (!authRes.ok) {
+        const errorText = await authRes.text();
+        throw new Error(`Auth service returned ${authRes.status}: ${errorText}`);
+    }
+
+    return await authRes.json();
+}
+
+/**
+ * Acquires an atomic processing lock and completes coin crediting + order finalization.
+ */
+async function lockAndCreditOrder({
+    BillingModel,
+    order,
+    paymentId,
+    signature,
+    sessionId,
+    webhookEventId,
+    fetchFn = globalThis.fetch,
+}) {
+    const staleThreshold = new Date(Date.now() - STALE_LOCK_WINDOW_MS);
+    const setFields = {
+        status: "processing",
+        processingStartedAt: new Date(),
+    };
+    if (paymentId) setFields.razorpayPaymentId = paymentId;
+    if (signature) setFields.razorpaySignature = signature;
+
+    const lockedOrder = await BillingModel.findOneAndUpdate(
+        {
+            _id: order._id,
+            $or: [
+                { status: "created" },
+                { status: "processing", processingStartedAt: { $lt: staleThreshold } },
+            ],
+        },
+        { $set: setFields },
+        { returnDocument: "after" }
+    );
+
+    if (!lockedOrder) {
+        const latest = await BillingModel.findById(order._id);
+        return { locked: false, latestOrder: latest };
+    }
+
+    return { locked: true, lockedOrder };
+}
+
 export const createOrder = async (req, res) => {
     try {
-        const { planId } = req.body
-        const userId = req.headers["x-user-id"]
-        const plan = PLANS[planId]
+        const { planId } = req.body;
+        const userId = req.headers["x-user-id"];
+        const plan = PLANS[planId];
 
         if (!plan) {
             return res.status(400).json({
@@ -24,11 +169,16 @@ export const createOrder = async (req, res) => {
             });
         }
 
-        const order = await razorpay.orders.create({
-            amount: plan.amount * 100,
-            currency: "INR",
-            receipt: `receipt_${Date.now()}`,
-        })
+        const order = await withTimeout(
+            () =>
+                razorpay.orders.create({
+                    amount: plan.amount * 100,
+                    currency: "INR",
+                    receipt: `receipt_${Date.now()}`,
+                }),
+            RAZORPAY_TIMEOUT_MS,
+            "Razorpay order creation"
+        );
 
         await Billing.create({
             userId,
@@ -36,170 +186,542 @@ export const createOrder = async (req, res) => {
             interviewCoins: plan.interviewCoins,
             razorpayOrderId: order.id,
             status: "created",
-        })
+        });
 
         return res.status(201).json({
             success: true,
             order,
-        })
-
+        });
     } catch (error) {
-        console.log(error)
+        console.error("createOrder error:", error.message);
         return res.status(500).json({
             success: false,
             message: "Failed to create order",
         });
     }
-}
+};
 
-export const verifyPayment = async (req, res) => {
-    try {
-        const userId = req.headers["x-user-id"];
-        if (!userId) {
-            return res.status(401).json({
-                success: false,
-                message: "Unauthorized: Missing user authentication",
+export function createVerifyPaymentHandler({
+    razorpayClient = razorpay,
+    BillingModel = Billing,
+    fetchFn = globalThis.fetch,
+} = {}) {
+    return async (req, res) => {
+        try {
+            const userId = req.headers["x-user-id"];
+            if (!userId) {
+                return res.status(401).json({
+                    success: false,
+                    message: "Unauthorized: Missing user authentication",
+                });
+            }
+
+            const {
+                razorpay_order_id,
+                razorpay_payment_id,
+                razorpay_signature,
+            } = req.body || {};
+
+            if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Missing payment verification parameters",
+                });
+            }
+
+            // Query stored order record using both razorpayOrderId and authenticated userId
+            const existingOrder = await BillingModel.findOne({
+                razorpayOrderId: razorpay_order_id,
+                userId,
             });
-        }
 
-        const {
-            razorpay_order_id,
-            razorpay_payment_id,
-            razorpay_signature,
-        } = req.body;
+            if (!existingOrder) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Order not found or does not belong to the authenticated user.",
+                });
+            }
 
-        if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-            return res.status(400).json({
-                success: false,
-                message: "Missing payment verification parameters",
+            // Step A — Signature Check WITHOUT mutating order status to "failed" on bad signature (Issue 04)
+            const genSign = crypto
+                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET || "")
+                .update(`${existingOrder.razorpayOrderId}|${razorpay_payment_id}`)
+                .digest("hex");
+
+            if (!timingSafeEqualHex(genSign, razorpay_signature)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Payment verification failed",
+                });
+            }
+
+            // Step B — Check current terminal states
+            if (existingOrder.status === "paid") {
+                return res.status(200).json({
+                    success: true,
+                    message: "Payment already verified and credited.",
+                });
+            }
+            if (existingOrder.status === "failed") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Payment failed and cannot be credited.",
+                });
+            }
+
+            // Step C — Atomic Lock (created / stale processing -> processing, 30s stale recovery)
+            const lockResult = await lockAndCreditOrder({
+                BillingModel,
+                order: existingOrder,
+                paymentId: razorpay_payment_id,
+                signature: razorpay_signature,
+                fetchFn,
             });
-        }
 
-        // Query stored order record using both razorpayOrderId and authenticated userId
-        const existingOrder = await Billing.findOne({
-            razorpayOrderId: razorpay_order_id,
-            userId,
-        });
+            if (!lockResult.locked) {
+                // Issue 05: Re-fetch latest state and respond accurately
+                const latest = lockResult.latestOrder;
+                if (latest?.status === "paid") {
+                    return res.status(200).json({
+                        success: true,
+                        message: "Payment already verified and credited.",
+                    });
+                }
+                if (latest?.status === "failed") {
+                    return res.status(400).json({
+                        success: false,
+                        message: latest.failureReason || "Payment has failed.",
+                    });
+                }
+                return res.status(202).json({
+                    success: false,
+                    message: "Payment verification is currently in progress. Please retry shortly.",
+                });
+            }
 
-        if (!existingOrder) {
-            return res.status(404).json({
-                success: false,
-                message: "Order not found or does not belong to the authenticated user.",
-            });
-        }
+            const paymentOrder = lockResult.lockedOrder;
 
-        // Step A — Signature Check: Verify HMAC signature using stored existingOrder.razorpayOrderId
-        const genSign = crypto
-            .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-            .update(`${existingOrder.razorpayOrderId}|${razorpay_payment_id}`)
-            .digest("hex");
+            // Step D — Server-Side Authoritative Capture Verification via Razorpay API (Issue 01)
+            let rzpPayment;
+            try {
+                rzpPayment = await withTimeout(
+                    () => razorpayClient.payments.fetch(razorpay_payment_id),
+                    RAZORPAY_TIMEOUT_MS,
+                    "Razorpay payment fetch"
+                );
+            } catch (fetchErr) {
+                console.error("Razorpay payment fetch failed:", fetchErr.message);
+                // Release lock back to "created" so user can safely retry when Razorpay responds
+                await BillingModel.findOneAndUpdate(
+                    { _id: paymentOrder._id, userId, status: "processing" },
+                    {
+                        $set: { status: "created" },
+                        $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
+                    }
+                );
+                return res.status(502).json({
+                    success: false,
+                    message: "Unable to verify payment status with payment gateway. Please retry shortly.",
+                });
+            }
 
-        if (genSign !== razorpay_signature) {
-            // Scope failed status update strictly to existingOrder and userId in created status
-            await Billing.findOneAndUpdate(
-                { _id: existingOrder._id, userId, status: "created" },
-                { status: "failed" }
+            const validation = validateCapturedPayment(rzpPayment, paymentOrder);
+            if (!validation.valid) {
+                if (validation.terminalFailure) {
+                    await BillingModel.findOneAndUpdate(
+                        { _id: paymentOrder._id, userId, status: "processing" },
+                        {
+                            $set: {
+                                status: "failed",
+                                failedAt: new Date(),
+                                failureReason: validation.reason,
+                            },
+                            $unset: { processingStartedAt: 1 },
+                        }
+                    );
+                } else {
+                    // Do NOT fail order on authorized/pending state or transient mismatch; revert lock to created
+                    await BillingModel.findOneAndUpdate(
+                        { _id: paymentOrder._id, userId, status: "processing" },
+                        {
+                            $set: { status: "created" },
+                            $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
+                        }
+                    );
+                }
+                return res.status(400).json({
+                    success: false,
+                    message: validation.reason,
+                });
+            }
+
+            // Step E — Idempotent Credit Call to Auth Service
+            const sessionId = req.headers["x-session-id"] || req.cookies?.session;
+            let authData;
+            try {
+                authData = await creditCoinsIdempotently({
+                    userId: paymentOrder.userId,
+                    amount: paymentOrder.interviewCoins,
+                    idempotencyKey: existingOrder.razorpayOrderId,
+                    sessionId,
+                    fetchFn,
+                });
+            } catch (authError) {
+                console.error("Failed to credit coins in Auth Service:", authError.message);
+                // Leave in "processing" for safe retry or background reconciliation
+                return res.status(502).json({
+                    success: false,
+                    message: "Payment processing error with coin credit. Please retry shortly or contact support.",
+                });
+            }
+
+            // Step F — Finalize to "paid"
+            await BillingModel.findOneAndUpdate(
+                { _id: paymentOrder._id, userId },
+                {
+                    $set: {
+                        status: "paid",
+                        paidAt: new Date(),
+                        razorpayPaymentId: razorpay_payment_id,
+                    },
+                }
             );
-            return res.status(400).json({
+
+            return res.status(200).json({
+                success: true,
+                message: "Payment verified and coins credited successfully",
+                interviewCoin: authData?.interviewCoin,
+            });
+        } catch (error) {
+            console.error("verifyPayment error:", error);
+            return res.status(500).json({
                 success: false,
                 message: "Payment verification failed",
             });
         }
+    };
+}
 
-        // Step B — Check Already Paid
-        if (existingOrder.status === "paid") {
-            return res.status(200).json({
-                success: true,
-                message: "Payment already verified and credited.",
-            });
-        }
+export const verifyPayment = createVerifyPaymentHandler();
 
-        // Step C — Atomic Lock (created / stale processing -> processing, with 30s stale recovery)
-        const staleThreshold = new Date(Date.now() - 30 * 1000);
-        const payment = await Billing.findOneAndUpdate(
-            {
-                _id: existingOrder._id,
-                userId,
-                $or: [
-                    { status: "created" },
-                    { status: "processing", processingStartedAt: { $lt: staleThreshold } }
-                ]
-            },
-            {
-                $set: {
-                    status: "processing",
-                    processingStartedAt: new Date(),
-                    razorpayPaymentId: razorpay_payment_id,
-                    razorpaySignature: razorpay_signature,
-                }
-            },
-            { new: true }
-        );
-
-        if (!payment) {
-            return res.status(202).json({
-                success: false,
-                message: "Payment verification is currently in progress. Please retry shortly.",
-            });
-        }
-
-        // Step D — Idempotent Credit Call to Auth Service
-        const authServiceUrl = process.env.AUTH_SERVICE_URL || "http://localhost:8001";
-        const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
-        const sessionId = req.headers["x-session-id"] || req.cookies?.session;
-
-        let authData;
+/**
+ * Signed Razorpay Webhook Handler (POST /webhook/razorpay) (Issue 02).
+ * Uses exact raw request body bytes for HMAC-SHA256 verification against RAZORPAY_WEBHOOK_SECRET.
+ */
+export function createRazorpayWebhookHandler({
+    razorpayClient = razorpay,
+    BillingModel = Billing,
+    fetchFn = globalThis.fetch,
+} = {}) {
+    return async (req, res) => {
         try {
-            const authRes = await fetch(`${authServiceUrl}/add-coins`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "x-internal-service-key": internalSecret || "",
-                },
-                body: JSON.stringify({
-                    userId: String(payment.userId),
-                    amount: payment.interviewCoins,
-                    idempotencyKey: existingOrder.razorpayOrderId,
-                    sessionId: sessionId || undefined,
-                }),
-            });
-
-            if (!authRes.ok) {
-                const errorText = await authRes.text();
-                throw new Error(`Auth service returned ${authRes.status}: ${errorText}`);
+            const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+            if (!webhookSecret) {
+                console.error("RAZORPAY_WEBHOOK_SECRET is not configured.");
+                return res.status(500).json({
+                    success: false,
+                    message: "Webhook secret is not configured.",
+                });
             }
 
-            authData = await authRes.json();
-        } catch (authError) {
-            console.error("Failed to credit coins in Auth Service:", authError.message);
-            // Do NOT roll back to "created" - leave in "processing" for safe retry after lock window
-            return res.status(502).json({
-                success: false,
-                message: "Payment processing error with coin credit. Please retry shortly or contact support.",
-            });
-        }
+            const signature = req.headers["x-razorpay-signature"];
+            if (!signature) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Missing X-Razorpay-Signature header.",
+                });
+            }
 
-        // Step E — Finalize to "paid"
-        await Billing.findOneAndUpdate(
-            { _id: payment._id, userId },
-            {
-                $set: {
+            const rawBodyBuffer = Buffer.isBuffer(req.rawBody)
+                ? req.rawBody
+                : Buffer.isBuffer(req.body)
+                    ? req.body
+                    : Buffer.from(typeof req.body === "string" ? req.body : JSON.stringify(req.body || {}), "utf8");
+
+            const expectedSignature = crypto
+                .createHmac("sha256", webhookSecret)
+                .update(rawBodyBuffer)
+                .digest("hex");
+
+            if (!timingSafeEqualHex(expectedSignature, String(signature))) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid webhook signature.",
+                });
+            }
+
+            let payload;
+            try {
+                payload = Buffer.isBuffer(req.body)
+                    ? JSON.parse(req.body.toString("utf8"))
+                    : typeof req.body === "string"
+                        ? JSON.parse(req.body)
+                        : req.body;
+            } catch {
+                return res.status(400).json({
+                    success: false,
+                    message: "Malformed webhook JSON payload.",
+                });
+            }
+
+            const event = payload?.event;
+            const eventId =
+                req.headers["x-razorpay-event-id"] ||
+                payload?.id ||
+                `${event || "unknown"}:${payload?.payload?.payment?.entity?.id || payload?.payload?.order?.entity?.id || payload?.created_at || Date.now()}`;
+
+            const paymentEntity = payload?.payload?.payment?.entity;
+            const orderEntity = payload?.payload?.order?.entity;
+            const orderId = paymentEntity?.order_id || orderEntity?.id;
+
+            if (!orderId) {
+                return res.status(200).json({ success: true, ignored: true, reason: "No order ID in webhook event" });
+            }
+
+            const existingOrder = await BillingModel.findOne({ razorpayOrderId: orderId });
+            if (!existingOrder) {
+                return res.status(200).json({ success: true, ignored: true, reason: "Order not registered" });
+            }
+
+            if (Array.isArray(existingOrder.webhookEventsProcessed) && existingOrder.webhookEventsProcessed.includes(eventId)) {
+                return res.status(200).json({ success: true, duplicate: true });
+            }
+
+            if (event === "payment.captured" || event === "order.paid") {
+                if (existingOrder.status === "paid") {
+                    await BillingModel.updateOne(
+                        { _id: existingOrder._id },
+                        { $addToSet: { webhookEventsProcessed: String(eventId) } }
+                    );
+                    return res.status(200).json({ success: true, duplicate: true });
+                }
+
+                // Resolve authoritative payment entity if order.paid arrived without paymentEntity
+                let authoritativePayment = paymentEntity;
+                if (!authoritativePayment && orderEntity) {
+                    const expectedPaise = Math.round(Number(existingOrder.amountInr ?? existingOrder.amount) * 100);
+                    if (
+                        orderEntity.id !== existingOrder.razorpayOrderId ||
+                        orderEntity.status !== "paid" ||
+                        Number(orderEntity.amount_paid) !== expectedPaise ||
+                        String(orderEntity.currency || "").toUpperCase() !== "INR"
+                    ) {
+                        return res.status(400).json({ success: false, message: "Invalid order.paid payload." });
+                    }
+                    // Try fetching payments for paymentId tracking if client is available
+                    try {
+                        const orderPayments = await withTimeout(
+                            () => razorpayClient.orders.fetchPayments(existingOrder.razorpayOrderId),
+                            RAZORPAY_TIMEOUT_MS,
+                            "Razorpay order payments fetch"
+                        );
+                        authoritativePayment = orderPayments?.items?.find((p) => p.status === "captured");
+                    } catch {
+                        // Proceed with validated orderEntity if fetch fails
+                    }
+                }
+
+                if (authoritativePayment) {
+                    const validation = validateCapturedPayment(authoritativePayment, existingOrder);
+                    if (!validation.valid) {
+                        return res.status(400).json({ success: false, message: validation.reason });
+                    }
+                }
+
+                const paymentId = authoritativePayment?.id || paymentEntity?.id;
+                const lockResult = await lockAndCreditOrder({
+                    BillingModel,
+                    order: existingOrder,
+                    paymentId,
+                    fetchFn,
+                });
+
+                if (!lockResult.locked) {
+                    const latest = lockResult.latestOrder;
+                    if (latest?.status === "paid") {
+                        await BillingModel.updateOne(
+                            { _id: existingOrder._id },
+                            { $addToSet: { webhookEventsProcessed: String(eventId) } }
+                        );
+                        return res.status(200).json({ success: true, duplicate: true });
+                    }
+                    return res.status(202).json({
+                        success: false,
+                        message: "Order verification currently in progress.",
+                    });
+                }
+
+                try {
+                    await creditCoinsIdempotently({
+                        userId: lockResult.lockedOrder.userId,
+                        amount: lockResult.lockedOrder.interviewCoins,
+                        idempotencyKey: existingOrder.razorpayOrderId,
+                        fetchFn,
+                    });
+                } catch (authErr) {
+                    console.error("Webhook failed to credit coins in Auth Service:", authErr.message);
+                    return res.status(502).json({
+                        success: false,
+                        message: "Auth service credit failed; webhook should be retried.",
+                    });
+                }
+
+                const finalizeSet = {
                     status: "paid",
                     paidAt: new Date(),
-                }
-            }
-        );
+                };
+                if (paymentId) finalizeSet.razorpayPaymentId = paymentId;
 
-        return res.status(200).json({
-            success: true,
-            message: "Payment verified and coins credited successfully",
-            interviewCoin: authData?.interviewCoin,
-        });
-    } catch (error) {
-        console.error("verifyPayment error:", error);
-        return res.status(500).json({
-            success: false,
-            message: "Payment verification failed",
-        });
-    }
-};
+                await BillingModel.findOneAndUpdate(
+                    { _id: lockResult.lockedOrder._id },
+                    {
+                        $set: finalizeSet,
+                        $addToSet: { webhookEventsProcessed: String(eventId) },
+                    }
+                );
+
+                return res.status(200).json({
+                    success: true,
+                    credited: true,
+                });
+            }
+
+            if (event === "payment.failed") {
+                if (existingOrder.status === "created" || existingOrder.status === "processing") {
+                    const failReason =
+                        paymentEntity?.error_description ||
+                        paymentEntity?.error_reason ||
+                        "Payment failed via Razorpay webhook.";
+                    await BillingModel.findOneAndUpdate(
+                        { _id: existingOrder._id, status: { $in: ["created", "processing"] } },
+                        {
+                            $set: {
+                                status: "failed",
+                                failedAt: new Date(),
+                                failureReason: failReason,
+                            },
+                            $unset: { processingStartedAt: 1 },
+                            $addToSet: { webhookEventsProcessed: String(eventId) },
+                        }
+                    );
+                }
+                return res.status(200).json({ success: true });
+            }
+
+            return res.status(200).json({ success: true, ignored: true });
+        } catch (error) {
+            console.error("razorpayWebhook error:", error);
+            return res.status(500).json({
+                success: false,
+                message: "Webhook processing failed",
+            });
+        }
+    };
+}
+
+export const razorpayWebhook = createRazorpayWebhookHandler();
+
+/**
+ * Background reconciliation worker for unresolved orders older than 2 minutes (< 24h old).
+ */
+export function createReconcilePendingOrders({
+    razorpayClient = razorpay,
+    BillingModel = Billing,
+    fetchFn = globalThis.fetch,
+} = {}) {
+    return async () => {
+        const now = Date.now();
+        const twoMinutesAgo = new Date(now - 2 * 60 * 1000);
+        const twentyFourHoursAgo = new Date(now - 24 * 60 * 60 * 1000);
+
+        const unresolvedOrders = await BillingModel.find({
+            status: { $in: ["created", "processing"] },
+            createdAt: { $lt: twoMinutesAgo, $gt: twentyFourHoursAgo },
+        })
+            .sort({ lastReconciledAt: 1, createdAt: 1 })
+            .limit(50);
+
+        if (!unresolvedOrders || unresolvedOrders.length === 0) {
+            return { checked: 0, credited: 0, failed: 0 };
+        }
+
+        let credited = 0;
+        let failed = 0;
+
+        for (const order of unresolvedOrders) {
+            try {
+                await BillingModel.updateOne(
+                    { _id: order._id },
+                    {
+                        $inc: { reconciliationAttempts: 1 },
+                        $set: { lastReconciledAt: new Date() },
+                    }
+                );
+
+                const orderPayments = await withTimeout(
+                    () => razorpayClient.orders.fetchPayments(order.razorpayOrderId),
+                    RAZORPAY_TIMEOUT_MS,
+                    "Razorpay reconciliation fetchPayments"
+                );
+
+                const items = Array.isArray(orderPayments?.items) ? orderPayments.items : [];
+                const capturedPayment = items.find((p) => validateCapturedPayment(p, order).valid);
+
+                if (capturedPayment) {
+                    const lockResult = await lockAndCreditOrder({
+                        BillingModel,
+                        order,
+                        paymentId: capturedPayment.id,
+                        fetchFn,
+                    });
+
+                    if (lockResult.locked) {
+                        await creditCoinsIdempotently({
+                            userId: lockResult.lockedOrder.userId,
+                            amount: lockResult.lockedOrder.interviewCoins,
+                            idempotencyKey: order.razorpayOrderId,
+                            fetchFn,
+                        });
+
+                        await BillingModel.findOneAndUpdate(
+                            { _id: lockResult.lockedOrder._id },
+                            {
+                                $set: {
+                                    status: "paid",
+                                    paidAt: new Date(),
+                                    razorpayPaymentId: capturedPayment.id,
+                                },
+                            }
+                        );
+                        credited++;
+                    }
+                } else if (items.length > 0) {
+                    const hasActive = items.some((p) => ["created", "authorized", "captured"].includes(p.status));
+                    const failedPayment = items.find((p) => p.status === "failed");
+                    const orderAgeMs = now - new Date(order.createdAt).getTime();
+
+                    if (!hasActive && failedPayment && orderAgeMs > 15 * 60 * 1000) {
+                        await BillingModel.findOneAndUpdate(
+                            { _id: order._id, status: { $in: ["created", "processing"] } },
+                            {
+                                $set: {
+                                    status: "failed",
+                                    failedAt: new Date(),
+                                    failureReason: failedPayment.error_description || "Reconciled terminal failure.",
+                                },
+                                $unset: { processingStartedAt: 1 },
+                            }
+                        );
+                        failed++;
+                    }
+                }
+            } catch (err) {
+                console.warn(`Billing reconciliation warning for order ${order.razorpayOrderId}:`, err.message);
+            }
+        }
+
+        return { checked: unresolvedOrders.length, credited, failed };
+    };
+}
+
+export const reconcilePendingOrders = createReconcilePendingOrders();

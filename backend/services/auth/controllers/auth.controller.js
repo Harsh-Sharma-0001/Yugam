@@ -9,13 +9,17 @@ import redis from "../../../shared/redis/redis.js";
 import { FEATURE_COIN_COSTS } from "../constants/coinPricing.js";
 
 /**
- * Executes a MongoDB operation inside a session transaction when supported,
- * with graceful fallback for standalone local instances.
+ * Executes a MongoDB operation inside a multi-document ACID session transaction.
+ * Refuses non-transactional fallback in production or when REQUIRE_MONGO_TRANSACTIONS=true.
  */
-const withTransaction = async (operation) => {
+export const withTransaction = async (operation, dbMongoose = mongoose) => {
+  const requireTransactions =
+    process.env.NODE_ENV === "production" ||
+    process.env.REQUIRE_MONGO_TRANSACTIONS === "true";
+
   let session = null;
   try {
-    session = await mongoose.startSession();
+    session = await dbMongoose.startSession();
     session.startTransaction();
     const result = await operation(session);
     await session.commitTransaction();
@@ -26,8 +30,9 @@ const withTransaction = async (operation) => {
         await session.abortTransaction();
       } catch (_) {}
     }
+
     // Fallback ONLY when MongoDB explicitly indicates standalone-server transactions unsupported (code 20 / IllegalOperation)
-    // AND explicitly allowed in non-production environments
+    // AND explicitly allowed in non-production environments without REQUIRE_MONGO_TRANSACTIONS
     const isStandaloneUnsupported =
       err.code === 20 ||
       err.codeName === "IllegalOperation" ||
@@ -36,6 +41,7 @@ const withTransaction = async (operation) => {
           err.message.includes("Transactions are not supported")));
 
     const allowStandaloneFallback =
+      !requireTransactions &&
       process.env.NODE_ENV !== "production" &&
       process.env.ALLOW_STANDALONE_MONGO === "true";
 
@@ -45,8 +51,52 @@ const withTransaction = async (operation) => {
     throw err;
   } finally {
     if (session) {
-      session.endSession();
+      await session.endSession();
     }
+  }
+};
+
+const safeRedisReady = (client = redis) =>
+  client &&
+  (client.status === "ready" || Object.prototype.hasOwnProperty.call(client, "get"));
+
+/**
+ * Immediately revokes all active Redis sessions for a user and notifies subscribed sockets.
+ */
+export const revokeAllUserSessions = async (userId, reason = "SESSION_REVOKED", redisClient = redis) => {
+  if (!userId) return 0;
+  const uid = String(userId);
+  try {
+    const [snakeSids, camelSids] = await Promise.all([
+      redisClient.smembers(`user_sessions:${uid}`).catch(() => []),
+      redisClient.smembers(`userSessions:${uid}`).catch(() => []),
+    ]);
+
+    const allSessionIds = Array.from(new Set([...(snakeSids || []), ...(camelSids || [])])).filter(Boolean);
+    if (allSessionIds.length > 0) {
+      const sessionKeys = allSessionIds.map((sid) => `session:${sid}`);
+      await redisClient.del(...sessionKeys);
+    }
+
+    await redisClient.del(`user_sessions:${uid}`, `userSessions:${uid}`);
+
+    if (reason === "ACCOUNT_SUSPENDED") {
+      await redisClient.set(`user:suspended:${uid}`, "1", "EX", 60 * 60 * 24 * 7);
+    }
+
+    await redisClient.publish(
+      "auth:session-revoked",
+      JSON.stringify({
+        userId: uid,
+        reason,
+        timestamp: Date.now(),
+      })
+    );
+
+    return allSessionIds.length;
+  } catch (err) {
+    console.error("revokeAllUserSessions error:", err.message);
+    return 0;
   }
 };
 
@@ -68,6 +118,14 @@ export const login = async (req, res) => {
 
     // 1. If user already exists in MongoDB
     if (user) {
+      // Block suspended users from creating new sessions
+      if (user.status === "suspended" || user.isSuspended === true) {
+        return res.status(403).json({
+          success: false,
+          message: "Account suspended: Access denied. Please contact your College Administrator.",
+        });
+      }
+
       // Connect firebaseUid if not yet associated
       if (!user.firebaseUid) {
         user.firebaseUid = decoded.uid;
@@ -149,6 +207,7 @@ export const login = async (req, res) => {
     }
 
     const sessionId = crypto.randomUUID();
+    const isUserSuspended = user.status === "suspended" || user.isSuspended === true;
 
     await redis.set(
       `session:${sessionId}`,
@@ -160,6 +219,7 @@ export const login = async (req, res) => {
         role: user.role || "student",
         institutionId: user.institutionId || "DEFAULT_COLLEGE",
         status: user.status || "active",
+        isSuspended: isUserSuspended,
         permissions: user.permissions || [],
         profile: user.profile || {},
       }),
@@ -167,7 +227,9 @@ export const login = async (req, res) => {
       60 * 60 * 24 * 7
     );
 
-    // Track active session in the user's session set
+    // Track active sessions in both per-user Redis sets
+    await redis.sadd(`user_sessions:${user._id}`, sessionId);
+    await redis.expire(`user_sessions:${user._id}`, 60 * 60 * 24 * 7);
     await redis.sadd(`userSessions:${user._id}`, sessionId);
     await redis.expire(`userSessions:${user._id}`, 60 * 60 * 24 * 7);
 
@@ -188,6 +250,7 @@ export const login = async (req, res) => {
 export const logout = async (req, res) => {
   try {
     const sessionId = req.cookies?.session;
+    const revokeAll = req.body?.allSessions === true || req.query?.all === "true";
 
     if (sessionId) {
       const session = await redis.get(`session:${sessionId}`);
@@ -195,7 +258,12 @@ export const logout = async (req, res) => {
         try {
           const sessionData = JSON.parse(session);
           if (sessionData?.userId) {
-            await redis.srem(`userSessions:${sessionData.userId}`, sessionId);
+            if (revokeAll) {
+              await revokeAllUserSessions(sessionData.userId, "USER_LOGOUT_ALL");
+            } else {
+              await redis.srem(`user_sessions:${sessionData.userId}`, sessionId);
+              await redis.srem(`userSessions:${sessionData.userId}`, sessionId);
+            }
           }
         } catch (e) {
           console.error("Error cleaning up user session set on logout:", e);
@@ -212,7 +280,39 @@ export const logout = async (req, res) => {
 
     return res.json({
       success: true,
-      message: "Logged out successfully",
+      message: revokeAll ? "Logged out from all sessions successfully" : "Logged out successfully",
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+export const logoutAll = async (req, res) => {
+  try {
+    const userId = req.userId || req.headers["x-user-id"];
+    let targetUserId = userId;
+    const sessionId = req.cookies?.session;
+    if (!targetUserId && sessionId) {
+      const rawSession = await redis.get(`session:${sessionId}`);
+      if (rawSession) {
+        targetUserId = JSON.parse(rawSession)?.userId;
+      }
+    }
+    if (!targetUserId) {
+      return res.status(401).json({ success: false, message: "Unauthorized: Active session required." });
+    }
+    await revokeAllUserSessions(targetUserId, "USER_LOGOUT_ALL");
+    res.clearCookie("session", {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+    });
+    return res.json({
+      success: true,
+      message: "All active sessions have been revoked.",
     });
   } catch (error) {
     return res.status(500).json({
@@ -231,6 +331,7 @@ export const syncFullUserDataInRedis = async (userId, updatedUser, specificSessi
       if (updatedUser.role !== undefined) sessionData.role = updatedUser.role;
       if (updatedUser.institutionId !== undefined) sessionData.institutionId = updatedUser.institutionId;
       if (updatedUser.status !== undefined) sessionData.status = updatedUser.status;
+      if (updatedUser.isSuspended !== undefined) sessionData.isSuspended = updatedUser.isSuspended;
       if (updatedUser.permissions !== undefined) sessionData.permissions = updatedUser.permissions;
       if (updatedUser.profile !== undefined) sessionData.profile = updatedUser.profile;
       return sessionData;
@@ -250,10 +351,15 @@ export const syncFullUserDataInRedis = async (userId, updatedUser, specificSessi
       }
     }
 
-    const userSessionsKey = `userSessions:${userId}`;
-    const sessionIds = await redis.smembers(userSessionsKey);
+    const snakeKey = `user_sessions:${userId}`;
+    const camelKey = `userSessions:${userId}`;
+    const [snakeSids, camelSids] = await Promise.all([
+      redis.smembers(snakeKey).catch(() => []),
+      redis.smembers(camelKey).catch(() => []),
+    ]);
+    const sessionIds = Array.from(new Set([...(snakeSids || []), ...(camelSids || [])]));
 
-    if (sessionIds && sessionIds.length > 0) {
+    if (sessionIds.length > 0) {
       for (const sid of sessionIds) {
         if (sid === specificSessionId) continue;
         const cached = await redis.get(`session:${sid}`);
@@ -267,7 +373,8 @@ export const syncFullUserDataInRedis = async (userId, updatedUser, specificSessi
             ttl > 0 ? ttl : 60 * 60 * 24 * 7
           );
         } else {
-          await redis.srem(userSessionsKey, sid);
+          await redis.srem(snakeKey, sid);
+          await redis.srem(camelKey, sid);
         }
       }
     }
@@ -349,7 +456,7 @@ export const useInterviewCoins = async (req, res) => {
       const updatedUser = await User.findOneAndUpdate(
         { _id: userId, interviewCoin: { $gte: cost } },
         { $inc: { interviewCoin: -cost } },
-        { new: true, ...(dbSession ? { session: dbSession } : {}) }
+        { returnDocument: "after", ...(dbSession ? { session: dbSession } : {}) }
       );
 
       if (!updatedUser) {
@@ -461,7 +568,7 @@ export const addCoins = async (req, res) => {
       const updatedUser = await User.findByIdAndUpdate(
         userId,
         { $inc: { interviewCoin: addAmount } },
-        { new: true, ...(dbSession ? { session: dbSession } : {}) }
+        { returnDocument: "after", ...(dbSession ? { session: dbSession } : {}) }
       );
 
       if (!updatedUser) {
@@ -565,7 +672,7 @@ export const deductFeatureCoins = async (req, res) => {
       const updatedUser = await User.findOneAndUpdate(
         { _id: userId, interviewCoin: { $gte: cost } },
         { $inc: { interviewCoin: -cost } },
-        { new: true, ...(dbSession ? { session: dbSession } : {}) }
+        { returnDocument: "after", ...(dbSession ? { session: dbSession } : {}) }
       );
 
       if (!updatedUser) {
@@ -720,7 +827,7 @@ export const refundFeatureCoins = async (req, res) => {
       const updatedUser = await User.findByIdAndUpdate(
         userId,
         { $inc: { interviewCoin: cost } },
-        { new: true, ...(dbSession ? { session: dbSession } : {}) }
+        { returnDocument: "after", ...(dbSession ? { session: dbSession } : {}) }
       );
 
       if (!updatedUser) {
@@ -849,6 +956,7 @@ export const getUserById = async (req, res) => {
         role: user.role || "student",
         institutionId: user.institutionId || "DEFAULT_COLLEGE",
         status: user.status || "active",
+        isSuspended: user.status === "suspended" || Boolean(user.isSuspended),
         permissions: user.permissions || [],
         profile: user.profile || {},
       },
@@ -1101,6 +1209,9 @@ export const updateUserRole = async (req, res) => {
       }
     }
 
+    const previousRole = targetUser.role;
+    const previousStatus = targetUser.status;
+
     if (role) {
       if (!["student", "trainer", "admin"].includes(role)) {
         return res.status(400).json({ success: false, message: `Invalid role: ${role}` });
@@ -1117,6 +1228,7 @@ export const updateUserRole = async (req, res) => {
         return res.status(400).json({ success: false, message: `Invalid status: ${status}` });
       }
       targetUser.status = status;
+      targetUser.isSuspended = status === "suspended";
     }
 
     await targetUser.save();
@@ -1130,7 +1242,19 @@ export const updateUserRole = async (req, res) => {
       details: { newRole: targetUser.role, permissions: targetUser.permissions, status: targetUser.status },
     });
 
-    await syncFullUserDataInRedis(targetUser._id, targetUser);
+    if (targetUser.status === "suspended" || targetUser.isSuspended === true) {
+      await revokeAllUserSessions(targetUser._id, "ACCOUNT_SUSPENDED");
+    } else if (role && role !== previousRole) {
+      if (previousStatus === "suspended" && targetUser.status === "active") {
+        await redis.del(`user:suspended:${targetUser._id}`).catch(() => {});
+      }
+      await revokeAllUserSessions(targetUser._id, "ROLE_CHANGED");
+    } else {
+      if (previousStatus === "suspended" && targetUser.status === "active") {
+        await redis.del(`user:suspended:${targetUser._id}`).catch(() => {});
+      }
+      await syncFullUserDataInRedis(targetUser._id, targetUser);
+    }
 
     return res.status(200).json({
       success: true,

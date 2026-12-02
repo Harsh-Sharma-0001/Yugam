@@ -5,6 +5,7 @@ const billingSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
+      index: true,
     },
     amount: {
       type: Number,
@@ -16,18 +17,45 @@ const billingSchema = new mongoose.Schema({
       required: true,
     },
 
-    razorpayOrderId: String,
-    razorpayPaymentId: String,
+    razorpayOrderId: {
+      type: String,
+      required: true,
+      unique: true,
+    },
+    razorpayPaymentId: {
+      type: String,
+    },
     razorpaySignature: String,
 
     status: {
       type: String,
       enum: ["created", "processing", "paid", "failed"],
       default: "created",
+      index: true,
     },
     processingStartedAt: Date,
     paidAt: Date,
-},{timestamps:true})
+    failedAt: Date,
+    failureReason: String,
+    webhookEventsProcessed: {
+      type: [String],
+      default: [],
+    },
+    reconciliationAttempts: {
+      type: Number,
+      default: 0,
+    },
+    lastReconciledAt: Date,
+},{timestamps:true});
+
+billingSchema.index(
+  { razorpayPaymentId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { razorpayPaymentId: { $type: "string", $gt: "" } },
+  }
+);
+billingSchema.index({ status: 1, createdAt: 1 });
 
 
 const Billing = mongoose.model("Billing",billingSchema)

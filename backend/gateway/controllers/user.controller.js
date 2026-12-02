@@ -22,6 +22,15 @@ export const getCurrentUser = async (req, res) => {
                 if (response.ok) {
                     const data = await response.json();
                     if (data?.success && data?.user) {
+                        if (data.user.status === "suspended" || data.user.isSuspended === true) {
+                            if (sessionId) {
+                                await redis.del(`session:${sessionId}`).catch(() => {});
+                            }
+                            return res.status(403).json({
+                                success: false,
+                                message: "Account suspended: Access denied.",
+                            });
+                        }
                         currentUser = {
                             ...currentUser,
                             name: data.user.name || currentUser?.name,
@@ -30,6 +39,7 @@ export const getCurrentUser = async (req, res) => {
                             role: data.user.role || currentUser?.role || "student",
                             institutionId: data.user.institutionId || currentUser?.institutionId || "DEFAULT_COLLEGE",
                             status: data.user.status || currentUser?.status || "active",
+                            isSuspended: data.user.status === "suspended" || Boolean(data.user.isSuspended),
                             permissions: data.user.permissions || currentUser?.permissions || [],
                             profile: data.user.profile || currentUser?.profile || {},
                         };
@@ -44,7 +54,9 @@ export const getCurrentUser = async (req, res) => {
                                 ttl > 0 ? ttl : 60 * 60 * 24 * 7
                             );
 
-                            // Track sessionId in userSessions set
+                            // Track sessionId in both per-user Redis sets
+                            await redis.sadd(`user_sessions:${userId}`, sessionId);
+                            await redis.expire(`user_sessions:${userId}`, 60 * 60 * 24 * 7);
                             await redis.sadd(`userSessions:${userId}`, sessionId);
                             await redis.expire(`userSessions:${userId}`, 60 * 60 * 24 * 7);
                         }

@@ -1,7 +1,109 @@
 import { Server } from "socket.io";
+import mongoose from "mongoose";
 import redis from "../../../shared/redis/redis.js";
 import LiveInterview from "../models/liveInterview.model.js";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
+
+const TERMINAL_ROOM_STATUSES = new Set(["completed", "cancelled", "terminated"]);
+
+const isRedisAvailable = (client) =>
+  Boolean(client && (client.status === "ready" || Object.prototype.hasOwnProperty.call(client, "get")));
+
+const isMongoAvailable = (Model) =>
+  Boolean(mongoose.connection.readyState === 1 || Object.prototype.hasOwnProperty.call(Model, "findById"));
+
+/**
+ * Handles auth:session-revoked Redis Pub/Sub events by immediately disconnecting matching sockets.
+ */
+export const createSessionRevocationHandler = (io) => async (messageStr) => {
+  try {
+    const payload = typeof messageStr === "string" ? JSON.parse(messageStr) : messageStr;
+    const revokedUserId = payload?.userId ? String(payload.userId) : null;
+    if (!revokedUserId) return 0;
+
+    let disconnectedCount = 0;
+    const socketsList =
+      io?.sockets?.sockets instanceof Map
+        ? Array.from(io.sockets.sockets.values())
+        : typeof io?.fetchSockets === "function"
+          ? await io.fetchSockets()
+          : [];
+
+    for (const sock of socketsList) {
+      const sockUserId = String(sock?.user?.userId || sock?.user?._id || sock?.data?.userId || "");
+      if (sockUserId === revokedUserId) {
+        sock.emit?.("auth:revoked", {
+          reason: payload?.reason || "SESSION_REVOKED",
+          message: "Your session has been revoked. Disconnecting from live studio.",
+        });
+        sock.disconnect?.(true);
+        disconnectedCount++;
+      }
+    }
+    return disconnectedCount;
+  } catch (err) {
+    console.error("Session revocation handler error:", err.message);
+    return 0;
+  }
+};
+
+/**
+ * Verifies live Redis session validity, non-suspension, and active (non-terminated) room status
+ * prior to allowing state-mutating socket events.
+ */
+export const verifyActiveSessionAndRoom = async (
+  socket,
+  { redisClient = redis, LiveInterviewModel = LiveInterview, checkRoomStatus = true } = {}
+) => {
+  const userId = String(socket?.data?.userId || socket?.user?.userId || socket?.user?._id || "");
+
+  if (socket?.sessionId && isRedisAvailable(redisClient)) {
+    const sessionStr = await redisClient.get(`session:${socket.sessionId}`);
+    const suspendedFlag = userId ? await redisClient.get(`user:suspended:${userId}`) : null;
+
+    let parsedSession = null;
+    if (sessionStr) {
+      try {
+        parsedSession = JSON.parse(sessionStr);
+      } catch {
+        parsedSession = null;
+      }
+    }
+
+    if (
+      !parsedSession ||
+      suspendedFlag ||
+      parsedSession.status === "suspended" ||
+      parsedSession.isSuspended === true
+    ) {
+      socket.emit?.("auth:revoked", {
+        reason: suspendedFlag || parsedSession?.isSuspended ? "ACCOUNT_SUSPENDED" : "SESSION_EXPIRED",
+        message: "Session expired or account suspended.",
+      });
+      socket.disconnect?.(true);
+      return { valid: false };
+    }
+  }
+
+  let liveInterview = null;
+  if (checkRoomStatus && socket?.data?.liveId && isMongoAvailable(LiveInterviewModel)) {
+    const queryResult = LiveInterviewModel.findById(socket.data.liveId);
+    liveInterview =
+      queryResult && typeof queryResult.select === "function"
+        ? await queryResult.select("status questions")
+        : await queryResult;
+
+    const roomStatus = String(liveInterview?.status || "").toLowerCase();
+    if (roomStatus && TERMINAL_ROOM_STATUSES.has(roomStatus)) {
+      socket.emit?.("workspace:error", {
+        message: `Interview session is already ${roomStatus}. Further mutations are disabled.`,
+      });
+      return { valid: false, liveInterview };
+    }
+  }
+
+  return { valid: true, liveInterview };
+};
 
 // Debounce helper for MongoDB persistence
 const debouncedUpdates = new Map();
@@ -40,8 +142,19 @@ export const createAnswerUpdateHandler = (socket, io) => async (payload = {}) =>
       return;
     }
 
+    const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+    if (!sessionCheck.valid) return;
+
     // Validate against actual stored questions length in room
-    const liveInterview = await LiveInterview.findById(liveId).select("questions");
+    const liveInterview = sessionCheck.liveInterview || (await LiveInterview.findById(liveId).select("questions status"));
+    const roomStatus = String(liveInterview?.status || "").toLowerCase();
+    if (roomStatus && TERMINAL_ROOM_STATUSES.has(roomStatus)) {
+      socket.emit("workspace:error", {
+        message: `Interview session is already ${roomStatus}. Further mutations are disabled.`,
+      });
+      return;
+    }
+
     const roomQuestionsCount = Array.isArray(liveInterview?.questions) ? liveInterview.questions.length : 0;
 
     if (roomQuestionsCount === 0 || questionIndex >= roomQuestionsCount) {
@@ -84,7 +197,7 @@ export const createAnswerUpdateHandler = (socket, io) => async (payload = {}) =>
  * Initializes and configures the Socket.IO server for real-time live interview rooms.
  * Enforces strict session verification, room-level authorization, and event-level RBAC.
  */
-export const initLiveRoomSocket = (httpServer) => {
+export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
   const io = new Server(httpServer, {
     cors: {
       origin: process.env.FRONTEND_URL || "http://localhost:5173",
@@ -94,7 +207,41 @@ export const initLiveRoomSocket = (httpServer) => {
     transports: ["websocket", "polling"],
   });
 
-  // Strict session verification middleware (P0-01, P1-06)
+  // Subscribe to Redis auth:session-revoked Pub/Sub for immediate live socket disconnection
+  const revocationHandler = createSessionRevocationHandler(io);
+  let subscriberClient = redisSub || null;
+  if (!subscriberClient && typeof redis.duplicate === "function") {
+    try {
+      subscriberClient = redis.duplicate({ lazyConnect: true });
+      subscriberClient.on("error", () => {});
+      if (process.env.NODE_ENV !== "test") {
+        subscriberClient
+          .connect()
+          .then(() => subscriberClient.subscribe("auth:session-revoked"))
+          .catch(() => {});
+      }
+    } catch {
+      subscriberClient = null;
+    }
+  } else if (subscriberClient && typeof subscriberClient.subscribe === "function") {
+    subscriberClient.subscribe("auth:session-revoked").catch?.(() => {});
+  }
+
+  if (subscriberClient && typeof subscriberClient.on === "function") {
+    subscriberClient.on("message", (channel, message) => {
+      if (channel === "auth:session-revoked") {
+        revocationHandler(message);
+      }
+    });
+  }
+
+  io.on("close", () => {
+    try {
+      subscriberClient?.disconnect?.();
+    } catch {}
+  });
+
+  // Strict session verification middleware (P0-01, P1-06, Issues 03 & 21)
   io.use(async (socket, next) => {
     try {
       const cookieHeader = socket.handshake.headers?.cookie || "";
@@ -126,12 +273,21 @@ export const initLiveRoomSocket = (httpServer) => {
         return next(new Error("Unauthorized"));
       }
 
-      // Reject suspended accounts immediately
-      if (sessionData.status === "suspended") {
+      const userId = String(sessionData.userId || sessionData._id);
+
+      // Reject suspended accounts immediately (session field or live Redis suspension flag)
+      let isSuspendedFlag = false;
+      if (isRedisAvailable(redis)) {
+        try {
+          isSuspendedFlag = Boolean(await redis.get(`user:suspended:${userId}`));
+        } catch {}
+      }
+      if (sessionData.status === "suspended" || sessionData.isSuspended === true || isSuspendedFlag) {
         return next(new Error("Unauthorized: Account suspended."));
       }
 
-      // Secure authenticated user object from server-side Redis session ONLY
+      // Secure authenticated user & sessionId from server-side Redis session ONLY
+      socket.sessionId = sessionId;
       socket.user = sessionData;
       next();
     } catch (err) {
@@ -394,12 +550,15 @@ export const initLiveRoomSocket = (httpServer) => {
     });
 
     // Workspace: Trainer pushes a question to the room (P0-02 RBAC strictly trainer)
-    socket.on("workspace:question-push", async (payload = {}) => {
+    const handleQuestionPush = async (payload = {}) => {
       try {
         if (!socket.data?.verified || socket.data.role !== "trainer") {
           socket.emit("workspace:error", { message: "Forbidden: Only faculty trainers can push questions." });
           return;
         }
+
+        const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+        if (!sessionCheck.valid) return;
 
         const liveId = socket.data.liveId;
         const rawText = String(payload.questionText || payload.text || "").trim();
@@ -417,6 +576,10 @@ export const initLiveRoomSocket = (httpServer) => {
 
         const liveInterview = await LiveInterview.findById(liveId);
         if (!liveInterview) return;
+        if (TERMINAL_ROOM_STATUSES.has(String(liveInterview.status || "").toLowerCase())) {
+          socket.emit("workspace:error", { message: `Interview session is already ${liveInterview.status}.` });
+          return;
+        }
 
         // Ensure all existing questions have valid questionText
         if (Array.isArray(liveInterview.questions)) {
@@ -447,7 +610,10 @@ export const initLiveRoomSocket = (httpServer) => {
       } catch (err) {
         console.error("workspace:question-push error:", err);
       }
-    });
+    };
+
+    socket.on("workspace:question-push", handleQuestionPush);
+    socket.on("question:push", handleQuestionPush);
 
     // Workspace: Switch active question (strictly trainer and bounded by stored questions)
     socket.on("workspace:active-question", async ({ questionIndex } = {}) => {
@@ -463,8 +629,11 @@ export const initLiveRoomSocket = (httpServer) => {
           return;
         }
 
+        const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+        if (!sessionCheck.valid) return;
+
         // Validate index against actual loaded room's stored questions
-        const liveInterview = await LiveInterview.findById(socket.data.liveId).select("questions");
+        const liveInterview = sessionCheck.liveInterview || (await LiveInterview.findById(socket.data.liveId).select("questions"));
         const roomQuestionsCount = Array.isArray(liveInterview?.questions) ? liveInterview.questions.length : 0;
 
         if (roomQuestionsCount === 0 || idx >= roomQuestionsCount) {
@@ -487,11 +656,15 @@ export const initLiveRoomSocket = (httpServer) => {
 
     socket.on("workspace:answer-update", handleAnswerUpdate);
     socket.on("workspace:answer-change", handleAnswerUpdate);
+    socket.on("answer:update", handleAnswerUpdate);
 
     // Workspace: Synced Monaco Code Editor
     const handleCodeUpdate = async (payload = {}) => {
       try {
         if (!socket.data?.verified) return;
+
+        const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+        if (!sessionCheck.valid) return;
 
         const liveId = socket.data.liveId;
         const code = String(payload.code || "");
@@ -530,11 +703,15 @@ export const initLiveRoomSocket = (httpServer) => {
 
     socket.on("workspace:code-update", handleCodeUpdate);
     socket.on("workspace:code-change", handleCodeUpdate);
+    socket.on("code:change", handleCodeUpdate);
 
     // Workspace: Synced language change
     const handleLanguageChange = async (payload = {}) => {
       try {
         if (!socket.data?.verified) return;
+        const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+        if (!sessionCheck.valid) return;
+
         const liveId = socket.data.liveId;
         const language = String(payload.language || "javascript").trim().slice(0, 50);
         socket.to(`live:${liveId}`).emit("workspace:language-changed", { language });
@@ -554,6 +731,9 @@ export const initLiveRoomSocket = (httpServer) => {
     // Workspace: Code execution output sharing
     socket.on("workspace:code-output", async ({ output, status } = {}) => {
       if (!socket.data?.verified) return;
+      const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: true });
+      if (!sessionCheck.valid) return;
+
       const liveId = socket.data.liveId;
       const safeOutput = typeof output === "string" ? output.slice(0, 51200) : JSON.stringify(output || {}).slice(0, 51200);
       const safeStatus = typeof status === "string" ? status.slice(0, 50) : undefined;
@@ -572,13 +752,19 @@ export const initLiveRoomSocket = (httpServer) => {
     });
 
     // Workspace: Session ended by trainer
-    socket.on("workspace:session-ended", ({ report } = {}) => {
+    const handleSessionEnded = async ({ report } = {}) => {
       if (!socket.data?.verified || socket.data.role !== "trainer") return;
+      const sessionCheck = await verifyActiveSessionAndRoom(socket, { checkRoomStatus: false });
+      if (!sessionCheck.valid) return;
+
       io.to(`live:${socket.data.liveId}`).emit("workspace:session-ended", {
         liveId: socket.data.liveId,
         report,
       });
-    });
+    };
+
+    socket.on("workspace:session-ended", handleSessionEnded);
+    socket.on("interview:complete", handleSessionEnded);
 
     // Workspace: Participant left the room / concluded session
     socket.on("workspace:peer-left", async ({ reason } = {}) => {

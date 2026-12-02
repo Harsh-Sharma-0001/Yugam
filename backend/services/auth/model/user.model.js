@@ -95,6 +95,12 @@ const userSchema = new mongoose.Schema(
       index: true,
     },
 
+    isSuspended: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
     permissions: {
       type: [String],
       default: [],

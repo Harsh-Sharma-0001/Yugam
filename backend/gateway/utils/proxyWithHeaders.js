@@ -11,11 +11,15 @@ export const proxyWithHeaders = (serviceUrl) => {
                 delete proxyReqOpts.headers["x-institution-id"];
                 delete proxyReqOpts.headers["x-user-name"];
                 delete proxyReqOpts.headers["x-user-section"];
+                delete proxyReqOpts.headers["x-user-suspended"];
 
                 if (srcReq.user) {
                     proxyReqOpts.headers["x-user-id"] = String(srcReq.user._id || srcReq.user.userId);
                     proxyReqOpts.headers["x-user-role"] = srcReq.user.role || "student";
                     proxyReqOpts.headers["x-institution-id"] = srcReq.user.institutionId || "DEFAULT_COLLEGE";
+                    if (srcReq.user.isSuspended === true || srcReq.user.status === "suspended") {
+                        proxyReqOpts.headers["x-user-suspended"] = "true";
+                    }
                     if (srcReq.user.name) {
                         proxyReqOpts.headers["x-user-name"] = encodeURIComponent(srcReq.user.name);
                     }

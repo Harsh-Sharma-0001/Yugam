@@ -5,9 +5,16 @@ import { connectDB } from "./configs/db.js";
 import billingRouter from "./routes/billing.route.js";
 import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
 import redis from "../../shared/redis/redis.js";
+import { reconcilePendingOrders } from "./controllers/billing.controller.js";
 
 const app = express();
-app.use(express.json());
+app.use(
+    express.json({
+        verify: (req, _res, buf) => {
+            req.rawBody = buf;
+        },
+    })
+);
 
 const PORT = process.env.PORT || 6005;
 
@@ -44,6 +51,17 @@ const startServer = async () => {
 
         app.listen(PORT, () => {
             console.log(`Billing-service Started on ${PORT}`);
+
+            if (process.env.NODE_ENV !== "test") {
+                const reconciliationInterval = setInterval(async () => {
+                    try {
+                        await reconcilePendingOrders();
+                    } catch (err) {
+                        console.warn("Billing reconciliation background worker warning:", err.message);
+                    }
+                }, 60_000);
+                reconciliationInterval.unref();
+            }
         });
     } catch (error) {
         console.error("Billing service startup failed:", error);

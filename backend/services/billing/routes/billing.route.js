@@ -1,10 +1,10 @@
-import express from "express"
-import { createOrder, verifyPayment } from "../controllers/billing.controller.js"
+import express from "express";
+import { createOrder, razorpayWebhook, verifyPayment } from "../controllers/billing.controller.js";
 
-const billingRouter = express.Router()
+const billingRouter = express.Router();
 
+billingRouter.post("/create", createOrder);
+billingRouter.post("/verify", verifyPayment);
+billingRouter.post("/webhook/razorpay", razorpayWebhook);
 
-billingRouter.post("/create",createOrder)
-billingRouter.post("/verify",verifyPayment)
-
-export default billingRouter
+export default billingRouter;

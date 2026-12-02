@@ -2,7 +2,7 @@ import "dotenv/config";
 import express from "express";
 import cookieParser from "cookie-parser";
 import mongoose from "mongoose";
-import { connectDb } from "./configs/db.js";
+import { connectDb, verifyMongoTransactionSupport } from "./configs/db.js";
 import authRouter from "./routes/auth.route.js";
 import redis from "../../shared/redis/redis.js";
 
@@ -29,6 +29,7 @@ app.use("/", authRouter);
 const startServer = async () => {
     try {
         await connectDb();
+        await verifyMongoTransactionSupport();
         try {
             await redis.ping();
             console.log("Auth Redis Ping OK");

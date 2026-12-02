@@ -10,6 +10,7 @@ import {
   getUserById,
   login,
   logout,
+  logoutAll,
   provisionUsers,
   refundFeatureCoins,
   refundUserCoins,
@@ -28,6 +29,7 @@ authRouter.post("/login", login);
 authRouter.post("/signup", login);
 authRouter.get("/logout", logout);
 authRouter.post("/logout", logout);
+authRouter.post("/logout-all", requireRole("student", "trainer", "admin"), logoutAll);
 
 // Profile Management (Authenticated user)
 authRouter.put("/profile", requireRole("student", "trainer", "admin"), updateProfile);
