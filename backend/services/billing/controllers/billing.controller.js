@@ -1,6 +1,9 @@
 import crypto from "crypto";
 import razorpay from "../configs/razorpay.js";
 import Billing from "../models/billing.model.js";
+import { createLogger } from "../../../shared/logger.js";
+
+const logger = createLogger("billing-service");
 
 const PLANS = {
     starter: {
@@ -421,7 +424,10 @@ export function createVerifyPaymentHandler({
                 interviewCoin: authData?.interviewCoin,
             });
         } catch (error) {
-            console.error("verifyPayment error:", error);
+            logger.error("verifyPayment failed", {
+                message: error?.message,
+                code: error?.code,
+            });
             return res.status(500).json({
                 success: false,
                 message: "Payment verification failed",
@@ -650,7 +656,10 @@ export function createRazorpayWebhookHandler({
 
             return res.status(200).json({ success: true, ignored: true });
         } catch (error) {
-            console.error("razorpayWebhook error:", error);
+            logger.error("razorpayWebhook failed", {
+                message: error?.message,
+                code: error?.code,
+            });
             return res.status(500).json({
                 success: false,
                 message: "Webhook processing failed",

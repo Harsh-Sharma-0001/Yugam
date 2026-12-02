@@ -1,3 +1,5 @@
+import { createLogger } from "../logger.js";
+
 /**
  * Centralized sanitized Express error handling middleware & controller helper (Issue 30 & Concern 8).
  * Strips stack traces, internal DB details, secrets, and PII in production responses.
@@ -38,6 +40,7 @@ export function sendSanitizedError(
 }
 
 export function createSanitizedErrorHandler(serviceName = "service") {
+  const logger = createLogger(serviceName);
   return (err, req, res, next) => {
     if (res.headersSent) {
       return next(err);
@@ -48,7 +51,9 @@ export function createSanitizedErrorHandler(serviceName = "service") {
         ? Number(err.statusCode || err.status)
         : 500;
 
-    console.error(`[${serviceName}] Error handling ${req?.method || "REQ"} ${req?.originalUrl || req?.url || ""}:`, {
+    const cleanPath = String(req?.originalUrl || req?.url || "").split("?")[0];
+    logger.error(`Error handling ${req?.method || "REQ"} ${cleanPath}`, {
+      requestId: req?.requestId || req?.headers?.["x-request-id"],
       statusCode,
       code: err?.code || err?.name || "INTERNAL_ERROR",
       message: err?.message || "Unknown error",

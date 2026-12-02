@@ -3,20 +3,20 @@ import { interviewAgent } from "../agents/interview.agent.js";
 import { summaryAgent } from "../agents/summary.agent.js";
 import { isGibberishOrEmpty, getZeroScoreFeedback } from "../utils/answerValidator.js";
 
-export async function interviewNode(state) {
+export async function interviewNode(state, config = {}) {
     const questions = await interviewAgent({
         role: state.role,
         type: state.type,
         useResume: state.useResume,
         resume: state.resume
-    });
+    }, { signal: config?.signal });
 
     return {
         questions
     };
 }
 
-export async function feedbackNode(state) {
+export async function feedbackNode(state, config = {}) {
     // 1. Deterministic Gibberish & Empty Non-Answer Guard
     if (isGibberishOrEmpty(state.answer)) {
         return {
@@ -28,14 +28,14 @@ export async function feedbackNode(state) {
         question: state.question,
         answer: state.answer,
         difficulty: state.difficulty,
-    });
+    }, { signal: config?.signal });
 
     return {
         feedback
     };
 }
 
-export async function summaryNode(state) {
+export async function summaryNode(state, config = {}) {
     let questions = Array.isArray(state.questions) ? [...state.questions] : [];
     if (questions.length > 0 && state.feedback) {
         questions = questions.map((q, idx) => {
@@ -75,7 +75,7 @@ export async function summaryNode(state) {
         questions,
         computedAverageScore,
         validAnsweredCount,
-    });
+    }, { signal: config?.signal });
 
     return {
         report

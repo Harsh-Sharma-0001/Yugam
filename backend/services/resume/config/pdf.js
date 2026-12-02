@@ -18,45 +18,49 @@ function createPdfBadRequestError(message) {
  * Rejects empty, corrupted, or password-protected/encrypted PDFs with 400 statusCode.
  */
 const extractText = async (filePath, { PDFParseClass = PDFParse } = {}) => {
-  const buffer = await fs.readFile(filePath);
-  if (!buffer || buffer.length < 5 || buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
-    throw createPdfBadRequestError("Corrupted or invalid PDF file.");
-  }
+  return withTimeout(
+    async (signal) => {
+      const buffer = await fs.readFile(filePath, { signal });
+      if (!buffer || buffer.length < 5 || buffer.subarray(0, 5).toString("latin1") !== "%PDF-") {
+        throw createPdfBadRequestError("Corrupted or invalid PDF file.");
+      }
 
-  const pdf = new PDFParseClass({
-    data: buffer,
-  });
+      const pdf = new PDFParseClass({
+        data: buffer,
+      });
 
-  try {
-    const result = await withTimeout(
-      () => pdf.getText(),
-      PDF_EXTRACTION_TIMEOUT_MS,
-      "PDF text extraction",
-      504
-    );
+      try {
+        const result = await pdf.getText();
+        const rawText = typeof result?.text === "string" ? result.text.trim() : "";
+        if (!rawText) {
+          throw createPdfBadRequestError("Could not extract text from the uploaded PDF.");
+        }
 
-    const rawText = typeof result?.text === "string" ? result.text.trim() : "";
-    if (!rawText) {
-      throw createPdfBadRequestError("Could not extract text from the uploaded PDF.");
-    }
-
-    return rawText.slice(0, MAX_PDF_TEXT_CHARS);
-  } catch (err) {
-    if (err?.statusCode === 400 || err?.isTimeout) {
-      throw err;
-    }
-    const msg = String(err?.message || "");
-    if (/password|encrypt|invalid|corrupt|xref|trailer|syntax|damaged/i.test(msg)) {
-      throw createPdfBadRequestError("PDF appears encrypted or corrupted and could not be processed.");
-    }
-    throw err;
-  } finally {
-    try {
-      await pdf.destroy();
-    } catch {
-      // ignore pdf cleanup error
-    }
-  }
+        return rawText.slice(0, MAX_PDF_TEXT_CHARS);
+      } catch (err) {
+        if (err?.statusCode === 400 || err?.isTimeout) {
+          throw err;
+        }
+        const msg = String(err?.message || "");
+        if (/password|encrypt|invalid|corrupt|xref|trailer|syntax|damaged/i.test(msg)) {
+          throw createPdfBadRequestError("PDF appears encrypted or corrupted and could not be processed.");
+        }
+        throw err;
+      } finally {
+        try {
+          await Promise.race([
+            pdf.destroy(),
+            new Promise((resolve) => setTimeout(resolve, 1_000)),
+          ]);
+        } catch {
+          // ignore pdf cleanup error
+        }
+      }
+    },
+    PDF_EXTRACTION_TIMEOUT_MS,
+    "PDF text extraction",
+    504
+  );
 };
 
 /**

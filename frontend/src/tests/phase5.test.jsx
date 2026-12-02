@@ -1,5 +1,5 @@
-import { describe, test, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { describe, test, expect, vi, afterEach, beforeEach } from "vitest";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import {
   acquireLocalMediaSafely,
   cleanupPeerConnection,
@@ -9,6 +9,52 @@ import ErrorBoundary from "../components/ErrorBoundary.jsx";
 import api from "../utils/axios.js";
 import { uploadResumeApi } from "../apis/resume.api.js";
 import { generateRoadmapApi } from "../apis/roadmap.api.js";
+import Scorer from "../pages/Scorer.jsx";
+import Roadmap from "../pages/Roadmap.jsx";
+
+vi.mock("react-router-dom", () => ({
+  useNavigate: () => vi.fn(),
+}));
+
+vi.mock("react-redux", () => ({
+  useDispatch: () => vi.fn(),
+  useSelector: (selector) => selector({ resume: { resume: null } }),
+}));
+
+vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }) => <>{children}</>,
+  motion: {
+    div: ({ children, ...rest }) => <div {...rest}>{children}</div>,
+    nav: ({ children, ...rest }) => <nav {...rest}>{children}</nav>,
+  },
+}));
+
+vi.mock("recharts", () => ({
+  PolarAngleAxis: () => null,
+  RadialBar: () => null,
+  RadialBarChart: ({ children }) => <div>{children}</div>,
+}));
+
+vi.mock("../components/roadmap/RoadmapResult", () => ({
+  default: ({ roadmap }) => <div data-testid="roadmap-result">{roadmap?.title}</div>,
+}));
+
+beforeEach(() => {
+  vi.spyOn(api, "get").mockImplementation(async (url) => {
+    if (String(url).includes("/api/resume/roles")) {
+      return {
+        data: {
+          success: true,
+          data: [
+            { id: "mern-stack-developer", label: "MERN Stack Developer" },
+            { id: "java-backend-developer", label: "Java Backend Developer" },
+          ],
+        },
+      };
+    }
+    return { data: { success: true, data: [] } };
+  });
+});
 
 afterEach(() => {
   cleanup();
@@ -121,5 +167,103 @@ describe("Frontend Phase 5 Hardening Tests", () => {
     expect(postSpy).toHaveBeenNthCalledWith(4, "/api/roadmap/generate", payload, {
       headers: { "Idempotency-Key": stableRoadmapKey },
     });
+  });
+
+  test("Scorer component reuses exact Idempotency-Key on retry after failure and rotates key when role changes", async () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const seenKeys = [];
+    const postSpy = vi.spyOn(api, "post").mockImplementation(async (_url, _body, config) => {
+      seenKeys.push(config?.headers?.["Idempotency-Key"]);
+      if (seenKeys.length <= 2) {
+        throw new Error("Transient gateway 504");
+      }
+      return {
+        data: {
+          success: true,
+          interviewCoin: 90,
+          data: {
+            _id: "res-1",
+            score: 88,
+            roleSkillAnalysis: { targetRoleLabel: "Java Backend Developer", matchedSkills: [], missingSkills: [] },
+          },
+        },
+      };
+    });
+
+    const { container } = render(<Scorer setUser={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText("MERN Stack")).toBeTruthy();
+    });
+
+    const fileInput = container.querySelector("#resumeFile");
+    const pdfFile = new File(["%PDF-1.7 test content"], "resume.pdf", {
+      type: "application/pdf",
+      lastModified: 1700000000000,
+    });
+    fireEvent.change(fileInput, { target: { files: [pdfFile] } });
+
+    const submitBtn = screen.getByRole("button", { name: /Analyze Resume & Calculate ATS Match/i });
+
+    // Attempt 1 fails -> retains key
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+
+    // Retry Attempt 2 with same file + role reuses exact key
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    expect(seenKeys[0]).toBeTruthy();
+    expect(seenKeys[1]).toBe(seenKeys[0]);
+
+    // Change target role inside the same mounted component -> rotates Idempotency-Key
+    fireEvent.click(screen.getByRole("button", { name: "Java Backend" }));
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3));
+
+    expect(seenKeys[2]).toBeTruthy();
+    expect(seenKeys[2]).not.toBe(seenKeys[0]);
+    consoleSpy.mockRestore();
+  });
+
+  test("Roadmap component reuses exact Idempotency-Key on retry after failure and rotates key when package changes", async () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const seenKeys = [];
+    const postSpy = vi.spyOn(api, "post").mockImplementation(async (_url, _body, config) => {
+      seenKeys.push(config?.headers?.["Idempotency-Key"]);
+      if (seenKeys.length <= 2) {
+        throw new Error("Simulated LLM timeout");
+      }
+      return {
+        data: {
+          success: true,
+          interviewCoin: 80,
+          data: { _id: "rm-3", title: "Generated Roadmap" },
+        },
+      };
+    });
+
+    render(<Roadmap setUser={vi.fn()} />);
+    const roleInput = screen.getByPlaceholderText(/Type or select a target role/i);
+    fireEvent.change(roleInput, { target: { value: "Backend Developer" } });
+
+    const generateBtn = screen.getByRole("button", { name: /Generate Roadmap/i });
+
+    // Attempt 1 fails -> retains key
+    fireEvent.click(generateBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+
+    // Retry Attempt 2 with identical role + package reuses exact key
+    fireEvent.click(generateBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    expect(seenKeys[0]).toBeTruthy();
+    expect(seenKeys[1]).toBe(seenKeys[0]);
+
+    // Change package tier inside the same mounted component -> rotates Idempotency-Key
+    fireEvent.click(screen.getByRole("button", { name: "30 LPA" }));
+    fireEvent.click(generateBtn);
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3));
+
+    expect(seenKeys[2]).toBeTruthy();
+    expect(seenKeys[2]).not.toBe(seenKeys[0]);
+    consoleSpy.mockRestore();
   });
 });

@@ -11,6 +11,10 @@ import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
  * transaction (Concern 6), falling back cleanly only when standalone topology / test mocks lack transactions.
  */
 async function runWithScheduleTransaction(operation) {
+  const requireTransactions =
+    process.env.NODE_ENV === "production" ||
+    process.env.REQUIRE_MONGO_TRANSACTIONS === "true";
+
   let session = null;
   let transactionStarted = false;
   try {
@@ -35,7 +39,7 @@ async function runWithScheduleTransaction(operation) {
         /transaction numbers are only allowed on a replica set member or mongos/i.test(err?.message || "") ||
         typeof mongoose.startSession !== "function");
 
-    if (isUnsupportedTopology) {
+    if (isUnsupportedTopology && !requireTransactions) {
       return await operation(null);
     }
     throw err;

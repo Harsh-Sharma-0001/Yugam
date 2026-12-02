@@ -4,7 +4,7 @@ import axios from "axios";
 
 const BASE_URL = "https://www.googleapis.com/youtube/v3/search";
 
-const searchVideo = async (topic, role = "") => {
+const searchVideo = async (topic, role = "", { signal } = {}) => {
   const cleanTopic = String(topic || "").trim();
   const cleanRole = String(role || "").trim();
   const defaultQuery = cleanRole ? `${cleanTopic} ${cleanRole} complete tutorial` : `${cleanTopic} complete tutorial`;
@@ -27,6 +27,8 @@ const searchVideo = async (topic, role = "") => {
         maxResults: 1,
         type: "video",
       },
+      timeout: 10_000,
+      signal: signal || AbortSignal.timeout(10_000),
     });
 
     if (data?.items && data.items.length > 0) {

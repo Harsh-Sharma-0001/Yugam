@@ -13,6 +13,9 @@ import redis, {
 } from "../../../shared/redis/redis.js";
 import { FEATURE_COIN_COSTS } from "../constants/coinPricing.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
+import { createLogger } from "../../../shared/logger.js";
+
+const logger = createLogger("auth-service");
 
 /**
  * Executes a MongoDB operation inside a multi-document ACID session transaction.
@@ -248,7 +251,10 @@ export const login = async (req, res) => {
 
     return res.json({ success: true, user });
   } catch (error) {
-    console.log(error);
+    logger.error("Auth login/signup failed", {
+      message: error?.message,
+      code: error?.code,
+    });
     return res.status(401).json({ message: error.message });
   }
 };
@@ -737,7 +743,10 @@ export const deductFeatureCoins = async (req, res) => {
         deducted: FEATURE_COIN_COSTS[req.body?.action] || 0,
       });
     }
-    console.error("deductFeatureCoins error:", error);
+    logger.error("deductFeatureCoins failed", {
+      message: error?.message,
+      code: error?.code,
+    });
     return sendSanitizedError(res, error, "Failed to deduct feature coins.");
   }
 };

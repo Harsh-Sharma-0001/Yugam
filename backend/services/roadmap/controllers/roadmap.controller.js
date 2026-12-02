@@ -7,10 +7,13 @@ import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
 import { validateResourceUrl } from "../utils/urlValidator.js";
+import { createLogger } from "../../../shared/logger.js";
 import {
     executeTwoPhaseRefund,
     reconcileStaleReservations,
 } from "../../../shared/utils/coinReservationHelper.js";
+
+const logger = createLogger("roadmap-service");
 
 export const RESERVATION_LEASE_MS = 5 * 60 * 1000;
 export const ROADMAP_LLM_TIMEOUT_MS = 20_000;
@@ -115,7 +118,7 @@ async function fetchAuthoritativeResume(userId, fetchFn = globalThis.fetch) {
 export function createGenerateRoadmapHandler({
     CoinReservationModel = CoinReservation,
     RoadmapModel = Roadmap,
-    graphInvokeFn = (input) => graph.invoke(input),
+    graphInvokeFn = (input, config) => graph.invoke(input, config),
     deductCoinsFn = deductCoins,
     refundCoinsFn = refundCoins,
     redisClient = redis,
@@ -294,13 +297,16 @@ export function createGenerateRoadmapHandler({
             let result;
             try {
                 result = await withTimeout(
-                    () =>
-                        graphInvokeFn({
-                            role: String(role).trim().slice(0, 150),
-                            targetPackage: String(targetPackage).trim().slice(0, 80),
-                            useResume: Boolean(useResume && activeResume),
-                            resume: activeResume || null,
-                        }),
+                    (signal) =>
+                        graphInvokeFn(
+                            {
+                                role: String(role).trim().slice(0, 150),
+                                targetPackage: String(targetPackage).trim().slice(0, 80),
+                                useResume: Boolean(useResume && activeResume),
+                                resume: activeResume || null,
+                            },
+                            { signal }
+                        ),
                     ROADMAP_LLM_TIMEOUT_MS,
                     "Roadmap AI generation",
                     504
@@ -412,7 +418,10 @@ export function createGenerateRoadmapHandler({
 
             return res.status(201).json(responseSnapshot);
         } catch (error) {
-            console.error("generateRoadmap error:", error);
+            logger.error("Roadmap generation failed", {
+                message: error?.message,
+                code: error?.code,
+            });
 
             // Durable two-phase refund only if coins were deducted AND Roadmap DB persistence did not complete
             let refundedBalance;

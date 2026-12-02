@@ -66,7 +66,7 @@ const DEFAULT_FAILED_SUMMARY = {
     ]
 };
 
-export const summaryAgent = async (data) => {
+export const summaryAgent = async (data, { signal: parentSignal } = {}) => {
     const computedAverageScore = typeof data.computedAverageScore === "number"
         ? Math.max(0, Math.min(100, Math.round(data.computedAverageScore)))
         : 0;
@@ -83,7 +83,6 @@ export const summaryAgent = async (data) => {
         };
     }
 
-    let response;
     try {
         const prompt = summaryPrompt({
             ...data,
@@ -91,11 +90,10 @@ export const summaryAgent = async (data) => {
             validAnsweredCount,
         });
 
-        response = await withTimeout(
-            () => llm.invoke(prompt),
+        const response = await withTimeout(
+            (signal) => llm.invoke(prompt, { signal }),
             INTERVIEW_LLM_TIMEOUT_MS,
-            "Interview summary LLM",
-            504
+            { label: "Interview summary LLM", statusCode: 504, parentSignal }
         );
 
         const cleaned = response?.content
@@ -106,10 +104,7 @@ export const summaryAgent = async (data) => {
         const parsed = JSON.parse(cleaned);
         return sanitizeInterviewSummaryOutput(parsed, computedAverageScore);
     } catch (error) {
-        console.error("Summary Agent Error:", error?.message);
-        if (response?.content) {
-            console.error("Summary Agent raw response content:", response.content);
-        }
+        console.error("Summary Agent Error:", error?.message || "Unknown error");
 
         // Resilient deterministic fallback
         return {

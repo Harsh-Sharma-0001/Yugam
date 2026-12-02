@@ -5,19 +5,17 @@ import { withTimeout } from "../../../shared/utils/asyncTimeout.js"
 
 const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
 
-export const interviewAgent = async (data) => {
-    let rawContent = "";
+export const interviewAgent = async (data, { signal: parentSignal } = {}) => {
     try {
         const isHr = String(data.type || "").trim().toLowerCase() === "hr";
         const prompt = isHr ? hrInterviewPrompt(data) : technicalInterviewPrompt(data);
 
         const response = await withTimeout(
-            () => llm.invoke(prompt),
+            (signal) => llm.invoke(prompt, { signal }),
             INTERVIEW_LLM_TIMEOUT_MS,
-            "Interview question generation LLM",
-            504
+            { label: "Interview question generation LLM", statusCode: 504, parentSignal }
         );
-        rawContent = response?.content || "";
+        const rawContent = response?.content || "";
 
         const cleaned = rawContent
             .replace(/```json/gi, "")
@@ -37,10 +35,7 @@ export const interviewAgent = async (data) => {
             throw new Error("Unable to locate JSON array in response");
         }
     } catch (error) {
-        console.error("Interview Agent Error:", error?.message);
-        if (rawContent) {
-            console.error("Raw LLM Response:", rawContent);
-        }
+        console.error("Interview Agent Error:", error?.message || "Unknown error");
         throw new Error("Failed to generate interview questions.");
     }
 };

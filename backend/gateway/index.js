@@ -10,6 +10,7 @@ import { createProxyMiddleware } from "http-proxy-middleware";
 import { getCurrentUser } from "./controllers/user.controller.js";
 import { liveHealthHandler, readyHealthHandler } from "./controllers/health.controller.js";
 import { isAuth, optionalAuth } from "./middleware/isAuth.js";
+import { createCsrfOriginMiddleware } from "./middleware/csrfOrigin.js";
 import { createRateLimiter } from "./middleware/rateLimiter.js";
 import { proxyWithHeaders } from "./utils/proxyWithHeaders.js";
 import { createSanitizedErrorHandler } from "../shared/middleware/errorHandler.js";
@@ -18,7 +19,20 @@ import { createLogger } from "../shared/logger.js";
 const app = express();
 const logger = createLogger("gateway");
 
-// Request-ID correlation & PII-redacted structured logging (Phase 5)
+export const GATEWAY_CSP_POLICY =
+    "default-src 'self'; " +
+    "script-src 'self' https://checkout.razorpay.com https://apis.google.com; " +
+    "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com; " +
+    "connect-src 'self' https://api.razorpay.com https://*.googleapis.com https://*.firebaseio.com https://apis.google.com ws: wss: http: https:; " +
+    "img-src 'self' data: blob: https:; " +
+    "style-src 'self' 'unsafe-inline' https:; " +
+    "font-src 'self' data: https:; " +
+    "media-src 'self' blob: data:; " +
+    "object-src 'none'; " +
+    "base-uri 'self'; " +
+    "frame-ancestors 'none'";
+
+// Request-ID correlation & PII-redacted structured logging (Phase 5 & P1-09)
 app.use((req, res, next) => {
     const requestId =
         (typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim()) ||
@@ -30,10 +44,12 @@ app.use((req, res, next) => {
     const startedAt = Date.now();
     res.on("finish", () => {
         if (process.env.NODE_ENV !== "test") {
+            const rawUrl = String(req.originalUrl || req.url || "");
+            const cleanPath = rawUrl.split("?")[0];
             logger.info("HTTP request", {
                 requestId,
                 method: req.method,
-                path: req.originalUrl || req.url,
+                path: cleanPath,
                 statusCode: res.statusCode,
                 durationMs: Date.now() - startedAt,
             });
@@ -42,12 +58,13 @@ app.use((req, res, next) => {
     next();
 });
 
-// Security headers applied to all gateway responses (Issue 22)
+// Security headers & Content Security Policy applied to all gateway responses (Issue 22 & P2-03)
 app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "camera=(self), microphone=(self)");
+    res.setHeader("Content-Security-Policy", GATEWAY_CSP_POLICY);
     if (process.env.NODE_ENV === "production") {
         res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     }
@@ -99,6 +116,7 @@ app.use(cors({
 
 app.use(morgan("dev"));
 app.use(cookieParser());
+app.use(createCsrfOriginMiddleware());
 
 const PORT = process.env.PORT || 6000;
 

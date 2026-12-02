@@ -46,9 +46,21 @@ const emailNotificationSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "sending", "sent", "failed", "skipped", "disabled"],
+      enum: [
+        "pending",
+        "sending",
+        "sent",
+        "failed",
+        "skipped",
+        "disabled",
+        "delivery_uncertain",
+      ],
       default: "pending",
       index: true,
+    },
+    claimToken: {
+      type: String,
+      default: null,
     },
     claimedAt: {
       type: Date,

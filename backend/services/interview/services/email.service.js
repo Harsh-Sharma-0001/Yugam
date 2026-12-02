@@ -1,4 +1,5 @@
 import "../env.js";
+import crypto from "crypto";
 import EmailNotification from "../models/emailNotification.model.js";
 import { renderInterviewNotificationEmail } from "../templates/interviewNotification.template.js";
 
@@ -20,6 +21,7 @@ export async function sendViaBrevo({
   subject,
   htmlContent,
   textContent,
+  idempotencyKey,
 }) {
   const isEnabled = process.env.EMAIL_NOTIFICATIONS_ENABLED === "true";
   const apiKey = process.env.BREVO_API_KEY;
@@ -57,13 +59,18 @@ export async function sendViaBrevo({
     textContent,
   };
 
+  const headers = {
+    "api-key": apiKey,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (idempotencyKey) {
+    headers["Idempotency-Key"] = String(idempotencyKey);
+  }
+
   const response = await fetch("https://api.brevo.com/v3/smtp/email", {
     method: "POST",
-    headers: {
-      "api-key": apiKey,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
+    headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
   });
@@ -282,6 +289,26 @@ export function createProcessPendingNotifications({
   return async () => {
     const now = new Date();
 
+    // P1-13: Recover expired final-attempt "sending" jobs cleanly into "delivery_uncertain"
+    if (typeof EmailNotificationModel.updateMany === "function") {
+      await EmailNotificationModel.updateMany(
+        {
+          status: "sending",
+          leaseExpiresAt: { $lte: now },
+          $expr: { $gte: ["$attemptCount", "$maxAttempts"] },
+        },
+        {
+          $set: {
+            status: "delivery_uncertain",
+            claimToken: null,
+            claimedAt: null,
+            leaseExpiresAt: null,
+            lastError: "Worker lease expired on final attempt",
+          },
+        }
+      ).catch(() => {});
+    }
+
     // Claim due pending/failed jobs OR abandoned sending jobs with expired leases (Issue 16)
     const candidates = await EmailNotificationModel.find({
       attemptCount: { $lt: 3 },
@@ -303,8 +330,32 @@ export function createProcessPendingNotifications({
 
     for (const job of candidates) {
       const leaseExpiry = new Date(Date.now() + EMAIL_LEASE_DURATION_MS);
+      const claimToken = crypto.randomUUID();
 
-      // Atomically claim the job with lease
+      // P1-13 safety: if a mock or caller returned a final-attempt expired sending job, mark delivery_uncertain
+      if (
+        job.status === "sending" &&
+        job.leaseExpiresAt &&
+        new Date(job.leaseExpiresAt) <= now &&
+        Number(job.attemptCount || 0) >= Number(job.maxAttempts || 3)
+      ) {
+        await EmailNotificationModel.findOneAndUpdate(
+          { _id: job._id, status: "sending" },
+          {
+            $set: {
+              status: "delivery_uncertain",
+              claimToken: null,
+              claimedAt: null,
+              leaseExpiresAt: null,
+              lastError: "Worker lease expired on final attempt",
+            },
+          },
+          { returnDocument: "after" }
+        );
+        continue;
+      }
+
+      // Atomically claim the job with lease + unique claimToken fence (P1-11)
       const claimed = await EmailNotificationModel.findOneAndUpdate(
         {
           _id: job._id,
@@ -317,6 +368,7 @@ export function createProcessPendingNotifications({
         {
           $set: {
             status: "sending",
+            claimToken,
             claimedAt: new Date(),
             leaseExpiresAt: leaseExpiry,
           },
@@ -327,9 +379,27 @@ export function createProcessPendingNotifications({
 
       if (!claimed) continue;
 
+      const finalizeClaimedJob = async (fields) =>
+        EmailNotificationModel.findOneAndUpdate(
+          { _id: claimed._id, status: "sending", claimToken },
+          {
+            $set: {
+              claimToken: null,
+              claimedAt: null,
+              leaseExpiresAt: null,
+              ...fields,
+            },
+          },
+          { returnDocument: "after" }
+        );
+
       try {
         // Re-verify recipient email via Auth Service if not yet verified (Issue 19)
-        if (!claimed.recipientVerified || !claimed.recipientEmail) {
+        let verifiedEmail = claimed.recipientEmail;
+        let verifiedName = claimed.recipientName;
+        let recipientVerified = claimed.recipientVerified;
+
+        if (!recipientVerified || !verifiedEmail) {
           const authLookup = await fetchAuthStudentsFn(claimed.institutionId);
           const studentMap = authLookup.ok
             ? buildStudentIndex(authLookup.students, claimed.institutionId)
@@ -344,65 +414,70 @@ export function createProcessPendingNotifications({
             !EMAIL_REGEX.test(String(resolvedStudent.email).trim())
           ) {
             const backoffMinutes = claimed.attemptCount === 1 ? 1 : claimed.attemptCount === 2 ? 5 : 15;
-            claimed.status = "pending";
-            claimed.claimedAt = null;
-            claimed.leaseExpiresAt = null;
-            claimed.nextRetryAt = new Date(Date.now() + backoffMinutes * 60_000);
-            claimed.lastError = "Recipient awaiting Auth Service verification";
-            await claimed.save();
-            failed++;
+            const finalized = await finalizeClaimedJob({
+              status: "pending",
+              nextRetryAt: new Date(Date.now() + backoffMinutes * 60_000),
+              lastError: "Recipient awaiting Auth Service verification",
+            });
+            if (finalized) failed++;
             continue;
           }
 
-          claimed.recipientEmail = String(resolvedStudent.email).trim();
-          claimed.recipientName = resolvedStudent.name || claimed.recipientName;
-          claimed.recipientVerified = true;
+          verifiedEmail = String(resolvedStudent.email).trim();
+          verifiedName = resolvedStudent.name || verifiedName;
+          recipientVerified = true;
         }
 
         const emailContent = renderInterviewNotificationEmail({
           notificationType: claimed.notificationType,
           schedule: claimed.payload,
-          recipientName: claimed.recipientName,
+          recipientName: verifiedName,
           frontendUrl: process.env.FRONTEND_URL || "http://localhost:5173",
           timeZone: process.env.EMAIL_TIMEZONE || "Asia/Kolkata",
         });
 
         const sendResult = await sendViaBrevoFn({
-          toEmail: claimed.recipientEmail,
-          toName: claimed.recipientName,
+          toEmail: verifiedEmail,
+          toName: verifiedName,
           subject: emailContent.subject,
           htmlContent: emailContent.htmlContent,
           textContent: emailContent.textContent,
+          idempotencyKey: claimed.idempotencyKey,
         });
-
-        claimed.claimedAt = null;
-        claimed.leaseExpiresAt = null;
-        claimed.lastError = null;
 
         if (sendResult?.skipped) {
           // Issue 17: accurately mark disabled/skipped deliveries as "skipped" (never "sent")
-          claimed.status = "skipped";
-          claimed.providerMessageId = sendResult.messageId || "MOCK_DISPATCH_BREVO_DISABLED";
-          await claimed.save();
-          skipped++;
+          const finalized = await finalizeClaimedJob({
+            status: "skipped",
+            recipientEmail: verifiedEmail,
+            recipientName: verifiedName,
+            recipientVerified,
+            providerMessageId: sendResult.messageId || "MOCK_DISPATCH_BREVO_DISABLED",
+            lastError: null,
+          });
+          if (finalized) skipped++;
         } else {
-          claimed.status = "sent";
-          claimed.providerMessageId = sendResult.messageId || "BREVO_SENT";
-          claimed.sentAt = new Date();
-          await claimed.save();
-          succeeded++;
+          const finalized = await finalizeClaimedJob({
+            status: "sent",
+            recipientEmail: verifiedEmail,
+            recipientName: verifiedName,
+            recipientVerified,
+            providerMessageId: sendResult.messageId || "BREVO_SENT",
+            sentAt: new Date(),
+            lastError: null,
+          });
+          if (finalized) succeeded++;
         }
       } catch (sendErr) {
-        failed++;
         const nextAttempt = claimed.attemptCount;
         const backoffMinutes = nextAttempt === 1 ? 1 : nextAttempt === 2 ? 5 : 15;
 
-        claimed.status = "failed";
-        claimed.claimedAt = null;
-        claimed.leaseExpiresAt = null;
-        claimed.nextRetryAt = new Date(Date.now() + backoffMinutes * 60_000);
-        claimed.lastError = sendErr.message || "Failed to dispatch email via Brevo";
-        await claimed.save();
+        const finalized = await finalizeClaimedJob({
+          status: "failed",
+          nextRetryAt: new Date(Date.now() + backoffMinutes * 60_000),
+          lastError: sendErr.message || "Failed to dispatch email via Brevo",
+        });
+        if (finalized) failed++;
       }
 
       // Small pacing delay to respect Brevo free-tier rate limits during batches

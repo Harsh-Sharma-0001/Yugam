@@ -18,6 +18,8 @@ import { createUploadResumeHandler } from "../services/resume/controllers/resume
 import extractText, { MAX_PDF_TEXT_CHARS, sweepOrphanTempPdfs } from "../services/resume/config/pdf.js";
 import { executeGuardedWorkspaceFlush, attachSocketRedisAdapter } from "../services/interview/socket/liveRoom.socket.js";
 import { proxyWithHeaders } from "../gateway/utils/proxyWithHeaders.js";
+import { createCsrfOriginMiddleware } from "../gateway/middleware/csrfOrigin.js";
+import { createProcessPendingNotifications } from "../services/interview/services/email.service.js";
 
 after(async () => {
   try {
@@ -307,5 +309,233 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
     assert.equal(okResult.flushed, true);
     assert.equal(dbWriteCount, 1);
     assert.equal(kv.has("workspace:flush:room-2"), false, "Flush lock must be released cleanly");
+  });
+
+  test("5. Batch B: withTimeout aborts AbortSignal & child parentSignal propagates cancellation", async () => {
+    let seenSignal = null;
+    let abortedEventFired = false;
+
+    await assert.rejects(
+      () =>
+        withTimeout(
+          (signal) => {
+            seenSignal = signal;
+            signal.addEventListener("abort", () => {
+              abortedEventFired = true;
+            });
+            return new Promise(() => {});
+          },
+          20,
+          { label: "Abort Test LLM", statusCode: 504 }
+        ),
+      (err) => err.statusCode === 504 && err.isTimeout === true
+    );
+
+    assert.ok(seenSignal);
+    assert.equal(seenSignal.aborted, true);
+    assert.equal(abortedEventFired, true);
+
+    const parent = new AbortController();
+    let childAborted = false;
+    setTimeout(() => parent.abort(new Error("parent cancelled")), 15);
+    await assert.rejects(
+      () =>
+        withTimeout(
+          (signal) =>
+            new Promise((_res, rej) => {
+              signal.addEventListener("abort", () => {
+                childAborted = true;
+                rej(signal.reason || new Error("Aborted"));
+              });
+            }),
+          5000,
+          { label: "Child LLM", parentSignal: parent.signal }
+        ),
+      /parent cancelled/
+    );
+    assert.equal(childAborted, true);
+  });
+
+  test("6. Batch B: Email worker claimToken fencing & expired final-attempt recovery into delivery_uncertain", async () => {
+    const expiredAt = new Date(Date.now() - 60_000);
+    const jobs = [
+      {
+        _id: "job-fence-1",
+        idempotencyKey: "sched-1:INTERVIEW_SCHEDULED:1",
+        institutionId: "INST_1",
+        recipientStudentId: "stu-1",
+        recipientName: "Aarav",
+        recipientEmail: "aarav@college.edu",
+        recipientVerified: true,
+        notificationType: "INTERVIEW_SCHEDULED",
+        payload: { role: "SDE", mode: "live", scheduledAt: new Date() },
+        status: "pending",
+        attemptCount: 0,
+        maxAttempts: 3,
+        nextRetryAt: new Date(Date.now() - 1000),
+        claimToken: null,
+        leaseExpiresAt: null,
+      },
+      {
+        _id: "job-uncertain-2",
+        idempotencyKey: "sched-2:INTERVIEW_SCHEDULED:1",
+        institutionId: "INST_1",
+        recipientStudentId: "stu-2",
+        recipientName: "Diya",
+        recipientEmail: "diya@college.edu",
+        recipientVerified: true,
+        notificationType: "INTERVIEW_SCHEDULED",
+        payload: { role: "SDE", mode: "live", scheduledAt: new Date() },
+        status: "sending",
+        attemptCount: 3,
+        maxAttempts: 3,
+        claimToken: "old-token-3",
+        leaseExpiresAt: expiredAt,
+      },
+    ];
+
+    const MockEmailModel = {
+      async updateMany(filter, update) {
+        let modified = 0;
+        for (const j of jobs) {
+          if (
+            filter.status === "sending" &&
+            j.status === "sending" &&
+            j.leaseExpiresAt <= filter.leaseExpiresAt.$lte &&
+            j.attemptCount >= j.maxAttempts
+          ) {
+            Object.assign(j, update.$set);
+            modified++;
+          }
+        }
+        return { modifiedCount: modified };
+      },
+      find() {
+        const active = jobs.filter((j) => j.status === "pending" && j.attemptCount < 3);
+        return {
+          sort() {
+            return this;
+          },
+          limit: async () => active,
+        };
+      },
+      async findOneAndUpdate(filter, update) {
+        const doc = jobs.find((j) => j._id === filter._id);
+        if (!doc) return null;
+        if (filter.status && doc.status !== filter.status) return null;
+        if (filter.claimToken && doc.claimToken !== filter.claimToken) return null;
+        if (update.$set) Object.assign(doc, update.$set);
+        if (update.$inc) doc.attemptCount += update.$inc.attemptCount;
+        return { ...doc };
+      },
+    };
+
+    let capturedIdemHeader = null;
+    const worker = createProcessPendingNotifications({
+      EmailNotificationModel: MockEmailModel,
+      sendViaBrevoFn: async ({ idempotencyKey }) => {
+        capturedIdemHeader = idempotencyKey;
+        // Simulate Worker B stealing lease with a new claimToken before Worker A finishes!
+        jobs[0].claimToken = "newer-worker-token";
+        return { success: true, messageId: "msg-late" };
+      },
+    });
+
+    const summary = await worker();
+    assert.equal(capturedIdemHeader, "sched-1:INTERVIEW_SCHEDULED:1");
+    assert.equal(summary.succeeded, 0, "Stale Worker A must NOT overwrite newer claimToken");
+    assert.equal(jobs[0].status, "sending");
+    assert.equal(jobs[0].claimToken, "newer-worker-token");
+
+    // Final-attempt expired sending job transitioned safely to delivery_uncertain
+    assert.equal(jobs[1].status, "delivery_uncertain");
+    assert.equal(jobs[1].claimToken, null);
+    assert.match(jobs[1].lastError, /final attempt/i);
+  });
+
+  test("7. Batch B: Logger expanded PII keys & circular object safety + Gateway CSRF Origin guard", () => {
+    const circularObj = { authToken: "secret-jwt", nested: { resume: "private CV", answer: "my answer" } };
+    circularObj.self = circularObj;
+
+    const origError = console.error;
+    let logged = null;
+    console.error = (s) => {
+      logged = JSON.parse(s);
+    };
+    try {
+      const logger = createLogger("audit-svc");
+      logger.error("Request failed", {
+        requestId: "req-safe-1",
+        sessionId: "sess-999",
+        "x-internal-service-key": "top-secret",
+        payload: circularObj,
+      });
+    } finally {
+      console.error = origError;
+    }
+
+    assert.equal(logged.requestId, "req-safe-1");
+    assert.equal(logged.sessionId, "[REDACTED]");
+    assert.equal(logged["x-internal-service-key"], "[REDACTED]");
+    assert.equal(logged.payload.authToken, "[REDACTED]");
+    assert.equal(logged.payload.nested.resume, "[REDACTED]");
+    assert.equal(logged.payload.nested.answer, "[REDACTED]");
+    assert.equal(logged.payload.self, "[CIRCULAR]");
+
+    // CSRF Origin middleware checks
+    const csrfMiddleware = createCsrfOriginMiddleware({
+      allowedOriginFn: () => "https://app.yugam.io",
+    });
+
+    const runCsrf = (req) => {
+      let passed = false;
+      let statusCode = 200;
+      let body = null;
+      const res = {
+        status(code) {
+          statusCode = code;
+          return this;
+        },
+        json(data) {
+          body = data;
+          return this;
+        },
+      };
+      csrfMiddleware(req, res, () => {
+        passed = true;
+      });
+      return { passed, statusCode, body };
+    };
+
+    const evilPost = runCsrf({
+      method: "POST",
+      originalUrl: "/api/resume/upload",
+      headers: { origin: "https://evil.example.com", cookie: "session=abc" },
+    });
+    assert.equal(evilPost.passed, false);
+    assert.equal(evilPost.statusCode, 403);
+
+    const missingOriginCookiePost = runCsrf({
+      method: "POST",
+      originalUrl: "/api/billing/create",
+      headers: { cookie: "session=abc" },
+      cookies: { session: "abc" },
+    });
+    assert.equal(missingOriginCookiePost.passed, false);
+    assert.equal(missingOriginCookiePost.statusCode, 403);
+
+    const validOriginPost = runCsrf({
+      method: "POST",
+      originalUrl: "/api/resume/upload",
+      headers: { origin: "https://app.yugam.io", cookie: "session=abc" },
+    });
+    assert.equal(validOriginPost.passed, true);
+
+    const webhookPost = runCsrf({
+      method: "POST",
+      originalUrl: "/api/billing/webhook/razorpay",
+      headers: {},
+    });
+    assert.equal(webhookPost.passed, true);
   });
 });

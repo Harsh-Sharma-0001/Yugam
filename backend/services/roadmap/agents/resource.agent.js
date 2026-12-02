@@ -3,19 +3,22 @@ import llm from "../configs/llm.js";
 import searchVideo from "../configs/youtube.js";
 import { validateResourceUrl, TRUSTED_RESOURCE_DOMAINS } from "../utils/urlValidator.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import { createLogger } from "../../../shared/logger.js";
+
+const logger = createLogger("resource-agent");
 
 const RESOURCE_LLM_TIMEOUT_MS = 20_000;
 
 export { validateResourceUrl, TRUSTED_RESOURCE_DOMAINS };
 
-const resourceAgent = async (state) => {
+const resourceAgent = async (state, config = {}) => {
     try {
         const roadmap = state.roadmap;
         const role = state.role || "";
         const moduleTitles = (roadmap.modules || []).map((module) => module.title).join("\n");
 
         const docsResponse = await withTimeout(
-            () =>
+            (signal) =>
                 llm.invoke([
                     new SystemMessage(`
 You are an expert technical documentation librarian.
@@ -40,10 +43,9 @@ Format:
 ]
 `),
                     new HumanMessage(`<module_titles>\n${moduleTitles}\n</module_titles>`),
-                ]),
+                ], { signal }),
             RESOURCE_LLM_TIMEOUT_MS,
-            "Roadmap resource discovery LLM",
-            504
+            { label: "Roadmap resource discovery LLM", statusCode: 504, parentSignal: config?.signal }
         );
 
         let docs = [];
@@ -75,7 +77,7 @@ Format:
             (roadmap.modules || []).map(async (module) => {
                 let video = null;
                 try {
-                    video = await searchVideo(module.title, role);
+                    video = await searchVideo(module.title, role, { signal: config?.signal });
                 } catch (err) {
                     console.warn("Video search error:", err?.message);
                 }
@@ -100,7 +102,10 @@ Format:
             roadmap,
         };
     } catch (error) {
-        console.error("Resource Agent Error:", error);
+        logger.error("Resource Agent Error", {
+            message: error?.message,
+            code: error?.code,
+        });
         return state;
     }
 };

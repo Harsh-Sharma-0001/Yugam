@@ -18,10 +18,13 @@ import {
 import { validatePdfBuffer } from "../utils/pdfValidator.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import { createLogger } from "../../../shared/logger.js";
 import {
   executeTwoPhaseRefund,
   reconcileStaleReservations,
 } from "../../../shared/utils/coinReservationHelper.js";
+
+const logger = createLogger("resume-service");
 export { validatePdfBuffer };
 
 export const RESUME_CACHE_TTL_SECONDS = 3600;
@@ -286,9 +289,9 @@ export function createUploadResumeHandler({
       try {
         await refreshLease();
 
-        // 6. Extract structured resume information using AI with explicit 20s deadline
+        // 6. Extract structured resume information using AI with explicit 20s deadline + AbortSignal
         rawResumeData = await withTimeout(
-          () => resumeAgentFn(resumeText),
+          (signal) => resumeAgentFn(resumeText, { signal }),
           RESUME_LLM_TIMEOUT_MS,
           "Resume AI analysis",
           504
@@ -435,7 +438,10 @@ export function createUploadResumeHandler({
 
       return res.status(200).json(responseSnapshot);
     } catch (error) {
-      console.error("Resume Upload Error:", error);
+      logger.error("Resume upload failed", {
+        message: error?.message,
+        code: error?.code,
+      });
 
       // Durable two-phase refund if coins were deducted
       let refundedBalance;

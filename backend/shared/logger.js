@@ -1,6 +1,6 @@
-const SENSITIVE_KEY_PATTERN = /^(email|studentemail|password|token|secret|authorization|cookie|set-cookie|apikey|api_key|razorpay_signature|phone|mobile|contactnumber)$/i;
+const SENSITIVE_KEY_PATTERN = /(token|secret|auth|cookie|session|password|key|signature|email|phone|mobile|contactnumber|resume|extractedtext|answer|transcript|private_key)/i;
 const EMAIL_PATTERN = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-const SECRET_KV_PATTERN = /(api[_-]?key|secret|password|token)\s*[:=]\s*([^\s,;]+)/gi;
+const SECRET_KV_PATTERN = /(api[_-]?key|secret|password|token|authorization|session)\s*[:=]\s*([^\s,;]+)/gi;
 
 export function redactPiiString(value) {
   if (typeof value !== "string") return value;
@@ -9,27 +9,31 @@ export function redactPiiString(value) {
     .replace(SECRET_KV_PATTERN, "$1=[REDACTED]");
 }
 
-export function sanitizeLogMeta(input, depth = 0) {
+export function sanitizeLogMeta(input, depth = 0, seen = new WeakSet()) {
   if (input === null || input === undefined) return input;
   if (depth > 4) return "[TRUNCATED]";
   if (typeof input === "string") return redactPiiString(input);
   if (typeof input === "number" || typeof input === "boolean") return input;
+  if (Buffer.isBuffer(input)) return "[BUFFER]";
   if (input instanceof Error) {
     return {
       name: input.name,
       message: redactPiiString(input.message || ""),
+      ...(input.code ? { code: input.code } : {}),
     };
   }
-  if (Array.isArray(input)) {
-    return input.slice(0, 20).map((item) => sanitizeLogMeta(item, depth + 1));
-  }
   if (typeof input === "object") {
+    if (seen.has(input)) return "[CIRCULAR]";
+    seen.add(input);
+    if (Array.isArray(input)) {
+      return input.slice(0, 20).map((item) => sanitizeLogMeta(item, depth + 1, seen));
+    }
     const out = {};
     for (const [key, val] of Object.entries(input)) {
       if (SENSITIVE_KEY_PATTERN.test(key.trim())) {
         out[key] = "[REDACTED]";
       } else {
-        out[key] = sanitizeLogMeta(val, depth + 1);
+        out[key] = sanitizeLogMeta(val, depth + 1, seen);
       }
     }
     return out;
@@ -45,9 +49,22 @@ export function createLogger(serviceName = "yugam-service") {
       level,
       service: serviceName,
       message: redactPiiString(String(message || "")),
-      ...(sanitizedMeta && typeof sanitizedMeta === "object" ? sanitizedMeta : { meta: sanitizedMeta }),
+      ...(sanitizedMeta && typeof sanitizedMeta === "object" && !Array.isArray(sanitizedMeta)
+        ? sanitizedMeta
+        : { meta: sanitizedMeta }),
     };
-    const serialized = JSON.stringify(entry);
+    let serialized;
+    try {
+      serialized = JSON.stringify(entry);
+    } catch {
+      serialized = JSON.stringify({
+        timestamp: entry.timestamp,
+        level,
+        service: serviceName,
+        message: entry.message,
+        meta: "[UNSERIALIZABLE]",
+      });
+    }
     if (level === "error") {
       console.error(serialized);
     } else if (level === "warn") {

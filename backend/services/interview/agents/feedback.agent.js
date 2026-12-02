@@ -67,22 +67,20 @@ export function sanitizeInterviewFeedbackOutput(parsed) {
     };
 }
 
-export const feedbackAgent = async (data) => {
+export const feedbackAgent = async (data, { signal: parentSignal } = {}) => {
     // 1. Deterministic Proctor Anti-Gibberish Check
     const candidateAnswer = data.answer || "";
     if (isGibberishOrEmpty(candidateAnswer)) {
         return getZeroScoreFeedback();
     }
 
-    let response;
     try {
         const prompt = feedbackPrompt(data);
 
-        response = await withTimeout(
-            () => llm.invoke(prompt),
+        const response = await withTimeout(
+            (signal) => llm.invoke(prompt, { signal }),
             INTERVIEW_LLM_TIMEOUT_MS,
-            "Interview feedback LLM",
-            504
+            { label: "Interview feedback LLM", statusCode: 504, parentSignal }
         );
 
         const cleaned = response?.content
@@ -95,11 +93,7 @@ export const feedbackAgent = async (data) => {
         // 2. Strict Score Normalization, Bounds Caps & Zero-Score Enforcement
         return sanitizeInterviewFeedbackOutput(parsed);
     } catch (error) {
-        console.error("Feedback Agent Error:", error?.message);
-        if (response?.content) {
-            console.error("Feedback Agent raw response content:", response.content);
-        }
-
+        console.error("Feedback Agent Error:", error?.message || "Unknown error");
         throw new Error("Failed to generate feedback");
     }
 };

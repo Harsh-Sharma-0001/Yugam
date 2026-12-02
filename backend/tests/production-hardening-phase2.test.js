@@ -492,8 +492,10 @@ describe("3. Email Worker Lease Recovery, Skipped Status & Recipient Verificatio
       async findOneAndUpdate(_filter, update) {
         if (update.$set) Object.assign(job, update.$set);
         if (update.$inc) job.attemptCount += update.$inc.attemptCount;
-        assert.ok(job.leaseExpiresAt instanceof Date);
-        assert.ok(job.leaseExpiresAt.getTime() > Date.now());
+        if (update.$set?.status === "sending") {
+          assert.ok(job.leaseExpiresAt instanceof Date);
+          assert.ok(job.leaseExpiresAt.getTime() > Date.now());
+        }
         return job;
       },
     };

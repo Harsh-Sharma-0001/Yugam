@@ -25,7 +25,7 @@ export const INTERVIEW_RESERVATION_LEASE_MS = 5 * 60 * 1000;
 export function createStartInterviewHandler({
     CoinReservationModel = CoinReservation,
     InterviewModel = Interview,
-    graphInvokeFn = (input) => graph.invoke(input),
+    graphInvokeFn = (input, config) => graph.invoke(input, config),
     deductCoinsFn = deductCoins,
     refundCoinsFn = refundCoins,
     redisClient = redis,
@@ -117,14 +117,17 @@ export function createStartInterviewHandler({
             let result;
             try {
                 result = await withTimeout(
-                    () =>
-                        graphInvokeFn({
-                            action: "start",
-                            role,
-                            type,
-                            useResume: Boolean(useResume && activeResume),
-                            resume: activeResume || {},
-                        }),
+                    (signal) =>
+                        graphInvokeFn(
+                            {
+                                action: "start",
+                                role,
+                                type,
+                                useResume: Boolean(useResume && activeResume),
+                                resume: activeResume || {},
+                            },
+                            { signal }
+                        ),
                     INTERVIEW_LLM_TIMEOUT_MS,
                     "Interview start LLM",
                     504
