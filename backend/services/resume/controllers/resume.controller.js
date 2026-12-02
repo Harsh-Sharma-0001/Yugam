@@ -17,10 +17,47 @@ import {
 } from "../utils/skillMatcher.js";
 import { validatePdfBuffer } from "../utils/pdfValidator.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
+import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
 export { validatePdfBuffer };
 
 export const RESUME_CACHE_TTL_SECONDS = 3600;
 export const RESERVATION_LEASE_MS = 5 * 60 * 1000;
+export const RESUME_LLM_TIMEOUT_MS = 20_000;
+export const MAX_EXTRACTED_PDF_CHARS = 60_000;
+
+export function sanitizeResumeAiOutput(rawData) {
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+    return null;
+  }
+  const capStr = (v, max = 300) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+  const capList = (arr, limit = 12, itemMax = 300) =>
+    Array.isArray(arr)
+      ? arr
+          .map((item) => capStr(String(item || ""), itemMax))
+          .filter(Boolean)
+          .slice(0, limit)
+      : [];
+
+  const parsedScore = Number(rawData.score);
+  const clampedScore = Number.isFinite(parsedScore)
+    ? Math.min(100, Math.max(0, Math.round(parsedScore)))
+    : 0;
+
+  return {
+    ...rawData,
+    name: capStr(rawData.name, 150),
+    email: capStr(rawData.email, 200),
+    phone: capStr(rawData.phone, 50),
+    summary: capStr(rawData.summary, 4000),
+    suggestedRole: capStr(rawData.suggestedRole, 150),
+    score: clampedScore,
+    skills: capList(rawData.skills, 40, 120),
+    missingSkills: capList(rawData.missingSkills, 30, 120),
+    strengths: capList(rawData.strengths, 8, 300),
+    weaknesses: capList(rawData.weaknesses, 8, 300),
+    recommendations: capList(rawData.recommendations, 8, 300),
+  };
+}
 
 /**
  * Extracts only the lightweight structured fields needed for scoring/roadmaps,
@@ -144,6 +181,28 @@ export function createUploadResumeHandler({
         }
       }
 
+      // 3b. Extract & validate PDF text BEFORE creating reservation or charging coins (RES-02/03/04)
+      let extractedRaw;
+      try {
+        extractedRaw = await extractTextFn(file.path);
+      } catch (pdfErr) {
+        if (pdfErr?.statusCode === 400) {
+          return res.status(400).json({
+            success: false,
+            message: pdfErr.message || "Invalid, encrypted, or unreadable PDF file.",
+          });
+        }
+        throw pdfErr;
+      }
+
+      const resumeText = typeof extractedRaw === "string" ? extractedRaw.trim().slice(0, MAX_EXTRACTED_PDF_CHARS) : "";
+      if (!resumeText) {
+        return res.status(400).json({
+          success: false,
+          message: "Could not extract readable text from the uploaded PDF.",
+        });
+      }
+
       // 4. Persist CoinReservation BEFORE coin deduction & expensive AI processing (Issue 12)
       reservationId = crypto.randomUUID();
       const initialLease = new Date(Date.now() + RESERVATION_LEASE_MS);
@@ -219,29 +278,23 @@ export function createUploadResumeHandler({
       const leaseTimer = setInterval(refreshLease, Math.floor(RESERVATION_LEASE_MS / 2));
       leaseTimer.unref?.();
 
-      let resumeText;
-      let resumeData;
+      let rawResumeData;
       try {
-        // 5. Extract text from PDF
-        resumeText = await extractTextFn(file.path);
-
-        if (!resumeText || !resumeText.trim()) {
-          throw new Error("Could not extract text from the uploaded PDF");
-        }
-
         await refreshLease();
 
-        // 6. Extract structured resume information using AI
-        resumeData = await resumeAgentFn(resumeText);
+        // 6. Extract structured resume information using AI with explicit 20s deadline
+        rawResumeData = await withTimeout(
+          () => resumeAgentFn(resumeText),
+          RESUME_LLM_TIMEOUT_MS,
+          "Resume AI analysis",
+          504
+        );
       } finally {
         clearInterval(leaseTimer);
       }
 
-      if (
-        !resumeData ||
-        typeof resumeData !== "object" ||
-        Array.isArray(resumeData)
-      ) {
+      const resumeData = sanitizeResumeAiOutput(rawResumeData);
+      if (!resumeData) {
         throw new Error("Invalid structured response from Resume AI");
       }
 

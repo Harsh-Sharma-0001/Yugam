@@ -1,8 +1,9 @@
 import llm from "../config/llm.js"
 import hrInterviewPrompt from "../prompts/hrInterviewPrompt.js"
 import technicalInterviewPrompt from "../prompts/technicalInterviewPrompt.js"
+import { withTimeout } from "../../../shared/utils/asyncTimeout.js"
 
-
+const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
 
 export const interviewAgent = async (data) => {
     let rawContent = "";
@@ -10,7 +11,12 @@ export const interviewAgent = async (data) => {
         const isHr = String(data.type || "").trim().toLowerCase() === "hr";
         const prompt = isHr ? hrInterviewPrompt(data) : technicalInterviewPrompt(data);
 
-        const response = await llm.invoke(prompt);
+        const response = await withTimeout(
+            () => llm.invoke(prompt),
+            INTERVIEW_LLM_TIMEOUT_MS,
+            "Interview question generation LLM",
+            504
+        );
         rawContent = response?.content || "";
 
         const cleaned = rawContent

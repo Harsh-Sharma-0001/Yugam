@@ -12,6 +12,7 @@ import InterviewReport from './pages/InterviewReport'
 import Roadmap from './pages/Roadmap'
 import Billing from './pages/Billing'
 import LiveInterviewRoom from './pages/LiveInterviewRoom'
+import ErrorBoundary from './components/ErrorBoundary'
 import { checkAuthStatus, AUTH_STATUS } from './apis/user.api'
 import { getResume } from './apis/resume.api'
 import { useDispatch } from 'react-redux'
@@ -93,7 +94,7 @@ function App() {
   }
 
   return (
-    <>
+    <ErrorBoundary studioTitle="Yugam Platform">
       <Routes>
         <Route 
           path='/' 
@@ -177,7 +178,9 @@ function App() {
           path='/live-interview/:scheduleId' 
           element={
             <ProtectedRoute user={user} loading={loading}>
-              <LiveInterviewRoom user={user} setUser={setUser} />
+              <ErrorBoundary studioTitle="Yugam Live Studio">
+                <LiveInterviewRoom user={user} setUser={setUser} />
+              </ErrorBoundary>
             </ProtectedRoute>
           } 
         />
@@ -196,7 +199,7 @@ function App() {
           element={<Navigate to="/" replace />} 
         />
       </Routes>
-    </>
+    </ErrorBoundary>
   )
 }
 

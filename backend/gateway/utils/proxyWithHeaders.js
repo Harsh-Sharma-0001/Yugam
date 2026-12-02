@@ -31,6 +31,11 @@ export const proxyWithHeaders = (serviceUrl) => {
                 }
 
                 proxyReqOpts.headers["x-gateway-secret"] = process.env.GATEWAY_INTERNAL_SECRET || "";
+                if (srcReq.requestId || srcReq.headers["x-request-id"]) {
+                    proxyReqOpts.headers["x-request-id"] = String(
+                        srcReq.requestId || srcReq.headers["x-request-id"]
+                    );
+                }
 
                 if (srcReq.cookies?.session) {
                     proxyReqOpts.headers["x-session-id"] = srcReq.cookies.session;

@@ -9,6 +9,7 @@ import {
   getInternalUserResume,
   reconcileStaleResumeReservations,
 } from "./controllers/resume.controller.js";
+import { sweepOrphanTempPdfs } from "./config/pdf.js";
 import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 import redis from "../../shared/redis/redis.js";
 
@@ -57,6 +58,7 @@ const startServer = async () => {
       console.log(`Resume-service Started on ${PORT}`);
 
       if (process.env.NODE_ENV !== "test") {
+        sweepOrphanTempPdfs().catch(() => {});
         const interval = setInterval(async () => {
           try {
             await reconcileStaleResumeReservations();

@@ -10,6 +10,11 @@ import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { getInterviewCacheKey, invalidateInterviewCache, clampScore } from "../utils/cacheKeys.js";
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
+import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import { sanitizeInterviewFeedbackOutput } from "../agents/feedback.agent.js";
+import { sanitizeInterviewSummaryOutput } from "../agents/summary.agent.js";
+
+const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
 
 export const startInterview = async (req, res) => {
     let reservationId;
@@ -66,13 +71,19 @@ export const startInterview = async (req, res) => {
             }
         }
 
-        const result = await graph.invoke({
-            action: "start",
-            role,
-            type,
-            useResume: Boolean(useResume && activeResume),
-            resume: activeResume || {}
-        });
+        const result = await withTimeout(
+            () =>
+                graph.invoke({
+                    action: "start",
+                    role,
+                    type,
+                    useResume: Boolean(useResume && activeResume),
+                    resume: activeResume || {},
+                }),
+            INTERVIEW_LLM_TIMEOUT_MS,
+            "Interview start LLM",
+            504
+        );
 
         const questions = result.questions;
 
@@ -233,19 +244,28 @@ export const submitAnswer = async (req, res) => {
             });
         }
 
-        // 4. LLM Feedback & Scoring
+        // 4. LLM Feedback & Scoring with 20s deadline + strict schema bounds clamping (AI-01/02/05)
         let result;
         try {
-            result = await graph.invoke({
-                action: "feedback",
-                question: currentQuestion.question,
-                answer: trimmedAnswer,
-                difficulty: currentQuestion.difficulty,
-                completed,
-                role: interview.role,
-                type: interview.type,
-                questions: interview.questions,
-            });
+            result = await withTimeout(
+                () =>
+                    graph.invoke({
+                        action: "feedback",
+                        question: currentQuestion.question,
+                        answer: trimmedAnswer,
+                        difficulty: currentQuestion.difficulty,
+                        completed,
+                        role: interview.role,
+                        type: interview.type,
+                        questions: interview.questions,
+                    }),
+                INTERVIEW_LLM_TIMEOUT_MS,
+                "Interview evaluation LLM",
+                504
+            );
+
+            const sanitizedFeedback = sanitizeInterviewFeedbackOutput(result?.feedback || {});
+            result = { ...result, feedback: sanitizedFeedback };
 
             // 5. Atomic Update with Concurrency Guard (requiring exact evaluationToken)
             const updateQuery = {
@@ -260,7 +280,7 @@ export const submitAnswer = async (req, res) => {
             const updateFields = {
                 $set: {
                     [`questions.${expectedIndex}.userAnswer`]: trimmedAnswer,
-                    [`questions.${expectedIndex}.feedback`]: result.feedback || {},
+                    [`questions.${expectedIndex}.feedback`]: sanitizedFeedback,
                     isEvaluating: false,
                     evaluatingStartedAt: null,
                     evaluationToken: null,
@@ -287,31 +307,13 @@ export const submitAnswer = async (req, res) => {
                     ? Math.round(questionScores.reduce((sum, s) => sum + s, 0) / totalQCount)
                     : 0;
 
-                let finalOverall = computedAvg;
-                const repScore = Number(result.report?.overallScore);
-                if (computedAvg === 0) {
-                    finalOverall = 0;
-                } else if (Number.isFinite(repScore)) {
-                    const minAllowed = Math.max(0, computedAvg - 3);
-                    const maxAllowed = Math.min(100, computedAvg + 3);
-                    finalOverall = Math.min(maxAllowed, Math.max(minAllowed, Math.round(repScore)));
-                }
+                const sanitizedReport = sanitizeInterviewSummaryOutput(result.report || {}, computedAvg);
 
-                updateFields.$set.overallScore = finalOverall;
-                updateFields.$set.summary = result.report?.summary || "";
-
-                if (computedAvg < 20 || questionScores.filter((s) => s > 0).length === 0) {
-                    updateFields.$set.strengths = [
-                        "No demonstrable strengths observed due to unanswered or invalid responses."
-                    ];
-                } else {
-                    updateFields.$set.strengths = Array.isArray(result.report?.strengths) && result.report.strengths.length > 0
-                        ? result.report.strengths
-                        : ["Demonstrated foundational domain awareness."];
-                }
-
-                updateFields.$set.weaknesses = Array.isArray(result.report?.weaknesses) ? result.report.weaknesses : [];
-                updateFields.$set.recommendations = Array.isArray(result.report?.recommendations) ? result.report.recommendations : [];
+                updateFields.$set.overallScore = sanitizedReport.overallScore;
+                updateFields.$set.summary = sanitizedReport.summary;
+                updateFields.$set.strengths = sanitizedReport.strengths;
+                updateFields.$set.weaknesses = sanitizedReport.weaknesses;
+                updateFields.$set.recommendations = sanitizedReport.recommendations;
 
                 // AI Domain Competency Evaluation (DSA, Technical, Communication)
                 const evaluatedQuestionsForDomain = allQuestions.map((q, idx) => {
@@ -320,7 +322,7 @@ export const submitAnswer = async (req, res) => {
                             question: q.question,
                             userAnswer: trimmedAnswer,
                             difficulty: q.difficulty,
-                            feedback: result.feedback || {},
+                            feedback: sanitizedFeedback,
                         };
                     }
                     return q;
@@ -330,8 +332,8 @@ export const submitAnswer = async (req, res) => {
                     type: interview.type,
                     role: interview.role,
                     questions: evaluatedQuestionsForDomain,
-                    evaluation: result.report || {},
-                    overallScore: finalOverall,
+                    evaluation: sanitizedReport,
+                    overallScore: sanitizedReport.overallScore,
                 });
 
                 updateFields.$set.domainScores = domainScores;

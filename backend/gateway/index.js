@@ -1,5 +1,6 @@
 import "dotenv/config";
 import http from "http";
+import crypto from "crypto";
 import express from "express";
 import proxy from "express-http-proxy";
 import cors from "cors";
@@ -12,8 +13,34 @@ import { isAuth, optionalAuth } from "./middleware/isAuth.js";
 import { createRateLimiter } from "./middleware/rateLimiter.js";
 import { proxyWithHeaders } from "./utils/proxyWithHeaders.js";
 import { createSanitizedErrorHandler } from "../shared/middleware/errorHandler.js";
+import { createLogger } from "../shared/logger.js";
 
 const app = express();
+const logger = createLogger("gateway");
+
+// Request-ID correlation & PII-redacted structured logging (Phase 5)
+app.use((req, res, next) => {
+    const requestId =
+        (typeof req.headers["x-request-id"] === "string" && req.headers["x-request-id"].trim()) ||
+        crypto.randomUUID();
+    req.requestId = requestId;
+    req.headers["x-request-id"] = requestId;
+    res.setHeader("X-Request-Id", requestId);
+
+    const startedAt = Date.now();
+    res.on("finish", () => {
+        if (process.env.NODE_ENV !== "test") {
+            logger.info("HTTP request", {
+                requestId,
+                method: req.method,
+                path: req.originalUrl || req.url,
+                statusCode: res.statusCode,
+                durationMs: Date.now() - startedAt,
+            });
+        }
+    });
+    next();
+});
 
 // Security headers applied to all gateway responses (Issue 22)
 app.use((req, res, next) => {
@@ -45,7 +72,7 @@ app.post(
     proxy(process.env.BILLING_SERVICE_URL || "http://localhost:8005", {
         parseReqBody: false,
         proxyReqPathResolver: () => "/webhook/razorpay",
-        proxyReqOptDecorator: (proxyReqOpts) => {
+        proxyReqOptDecorator: (proxyReqOpts, srcReq) => {
             delete proxyReqOpts.headers["x-user-id"];
             delete proxyReqOpts.headers["x-user-role"];
             delete proxyReqOpts.headers["x-institution-id"];
@@ -53,6 +80,11 @@ app.post(
             delete proxyReqOpts.headers["x-user-section"];
             delete proxyReqOpts.headers["x-user-suspended"];
             proxyReqOpts.headers["x-gateway-secret"] = process.env.GATEWAY_INTERNAL_SECRET || "";
+            if (srcReq?.requestId || srcReq?.headers?.["x-request-id"]) {
+                proxyReqOpts.headers["x-request-id"] = String(
+                    srcReq.requestId || srcReq.headers["x-request-id"]
+                );
+            }
             return proxyReqOpts;
         },
     })

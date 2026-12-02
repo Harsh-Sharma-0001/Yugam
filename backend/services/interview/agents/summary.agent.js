@@ -1,5 +1,49 @@
 import llm from "../config/llm.js";
 import summaryPrompt from "../prompts/summaryPrompt.js";
+import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+
+const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
+const capText = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : String(v || "").trim().slice(0, max));
+const capList = (arr, limit = 8, itemMax = 300) =>
+    Array.isArray(arr) ? arr.map((x) => capText(x, itemMax)).filter(Boolean).slice(0, limit) : [];
+
+export function sanitizeInterviewSummaryOutput(parsed, computedAverageScore = 0) {
+    const safeAvg = Math.min(100, Math.max(0, Math.round(Number(computedAverageScore) || 0)));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ...DEFAULT_FAILED_SUMMARY, overallScore: safeAvg };
+    }
+
+    let finalOverallScore = safeAvg;
+    const parsedScore = Number(parsed.overallScore);
+    if (safeAvg === 0) {
+        finalOverallScore = 0;
+    } else if (Number.isFinite(parsedScore)) {
+        const minAllowed = Math.max(0, safeAvg - 3);
+        const maxAllowed = Math.min(100, safeAvg + 3);
+        finalOverallScore = Math.min(maxAllowed, Math.max(minAllowed, Math.round(parsedScore)));
+    }
+
+    if (safeAvg < 20) {
+        const weaknesses = capList(parsed.weaknesses, 8, 300);
+        const recommendations = capList(parsed.recommendations, 8, 300);
+        return {
+            overallScore: finalOverallScore,
+            summary: capText(parsed.summary, 4000) || DEFAULT_FAILED_SUMMARY.summary,
+            strengths: ["No demonstrable strengths observed due to unanswered or invalid responses."],
+            weaknesses: weaknesses.length > 0 ? weaknesses : DEFAULT_FAILED_SUMMARY.weaknesses,
+            recommendations: recommendations.length > 0 ? recommendations : DEFAULT_FAILED_SUMMARY.recommendations,
+        };
+    }
+
+    const strengths = capList(parsed.strengths, 8, 300);
+    return {
+        overallScore: finalOverallScore,
+        summary: capText(parsed.summary, 4000) || "Candidate completed the interview evaluation.",
+        strengths: strengths.length > 0 ? strengths : ["Demonstrated foundational domain awareness."],
+        weaknesses: capList(parsed.weaknesses, 8, 300),
+        recommendations: capList(parsed.recommendations, 8, 300),
+    };
+}
 
 const DEFAULT_FAILED_SUMMARY = {
     overallScore: 0,
@@ -47,7 +91,12 @@ export const summaryAgent = async (data) => {
             validAnsweredCount,
         });
 
-        response = await llm.invoke(prompt);
+        response = await withTimeout(
+            () => llm.invoke(prompt),
+            INTERVIEW_LLM_TIMEOUT_MS,
+            "Interview summary LLM",
+            504
+        );
 
         const cleaned = response?.content
             ?.replace(/```json/g, "")
@@ -55,42 +104,7 @@ export const summaryAgent = async (data) => {
             ?.trim() || "";
 
         const parsed = JSON.parse(cleaned);
-
-        // Deterministic Score Clamping (within ±3 points of computed average)
-        let finalOverallScore = computedAverageScore;
-        const parsedScore = Number(parsed.overallScore);
-        if (Number.isFinite(parsedScore)) {
-            const minAllowed = Math.max(0, computedAverageScore - 3);
-            const maxAllowed = Math.min(100, computedAverageScore + 3);
-            finalOverallScore = Math.min(maxAllowed, Math.max(minAllowed, Math.round(parsedScore)));
-        }
-
-        // Integrity check: If score is very low, eliminate hallucinated strengths
-        if (computedAverageScore < 20) {
-            return {
-                overallScore: finalOverallScore,
-                summary: parsed.summary || DEFAULT_FAILED_SUMMARY.summary,
-                strengths: [
-                    "No demonstrable strengths observed due to unanswered or invalid responses."
-                ],
-                weaknesses: Array.isArray(parsed.weaknesses) && parsed.weaknesses.length > 0
-                    ? parsed.weaknesses
-                    : DEFAULT_FAILED_SUMMARY.weaknesses,
-                recommendations: Array.isArray(parsed.recommendations) && parsed.recommendations.length > 0
-                    ? parsed.recommendations
-                    : DEFAULT_FAILED_SUMMARY.recommendations,
-            };
-        }
-
-        return {
-            overallScore: finalOverallScore,
-            summary: parsed.summary || "Candidate completed the interview evaluation.",
-            strengths: Array.isArray(parsed.strengths) && parsed.strengths.length > 0
-                ? parsed.strengths
-                : ["Demonstrated foundational domain awareness."],
-            weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses : [],
-            recommendations: Array.isArray(parsed.recommendations) ? parsed.recommendations : [],
-        };
+        return sanitizeInterviewSummaryOutput(parsed, computedAverageScore);
     } catch (error) {
         console.error("Summary Agent Error:", error?.message);
         if (response?.content) {

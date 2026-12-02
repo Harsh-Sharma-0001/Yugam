@@ -5,8 +5,84 @@ import Roadmap from "../models/roadmap.model.js";
 import CoinReservation from "../models/coinReservation.model.js";
 import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
+import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import { validateResourceUrl } from "../utils/urlValidator.js";
 
 export const RESERVATION_LEASE_MS = 5 * 60 * 1000;
+export const ROADMAP_LLM_TIMEOUT_MS = 20_000;
+
+function isValidHttpsUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const trimmed = rawUrl.trim();
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:") return "";
+        // Prefer validateResourceUrl allowlist when domain matches; reject any non-https URLs unconditionally
+        return validateResourceUrl(trimmed, null) || parsed.toString();
+    } catch {
+        return "";
+    }
+}
+
+export function sanitizeRoadmapOutput(rawRoadmap, { requestedRole = "", requestedPackage = "" } = {}) {
+    if (!rawRoadmap || typeof rawRoadmap !== "object" || Array.isArray(rawRoadmap)) {
+        throw new Error("Invalid structured response from Roadmap AI");
+    }
+
+    const capStr = (v, maxLen = 200) => (typeof v === "string" ? v.trim().slice(0, maxLen) : String(v || "").trim().slice(0, maxLen));
+    const allowedLevels = new Set(["Beginner", "Intermediate", "Advanced"]);
+    const allowedDifficulties = new Set(["Easy", "Medium", "Hard"]);
+
+    const rawLevel = capStr(rawRoadmap.level || "Intermediate", 40);
+    const normalizedLevel = allowedLevels.has(rawLevel) ? rawLevel : "Intermediate";
+
+    const sourceList = Array.isArray(rawRoadmap.modules)
+        ? rawRoadmap.modules
+        : Array.isArray(rawRoadmap.phases)
+            ? rawRoadmap.phases
+            : [];
+
+    const sanitizedModules = sourceList.slice(0, 10).map((mod, idx) => {
+        const rawDiff = capStr(mod?.difficulty || "Medium", 20);
+        const difficulty = allowedDifficulties.has(rawDiff) ? rawDiff : "Medium";
+
+        const rawTopics = Array.isArray(mod?.topics)
+            ? mod.topics.map((t) => capStr(t, 200)).filter(Boolean).slice(0, 12)
+            : undefined;
+
+        const cleanYoutube = isValidHttpsUrl(mod?.youtube);
+        const cleanArticle = isValidHttpsUrl(mod?.article);
+        const cleanResources = Array.isArray(mod?.resources)
+            ? mod.resources
+                  .map((r) => (typeof r === "string" ? isValidHttpsUrl(r) : { ...r, url: isValidHttpsUrl(r?.url) }))
+                  .filter((r) => (typeof r === "string" ? Boolean(r) : Boolean(r?.url)))
+                  .slice(0, 10)
+            : undefined;
+
+        return {
+            ...(mod && typeof mod === "object" ? mod : {}),
+            title: capStr(mod?.title || `Module ${idx + 1}`, 200) || `Module ${idx + 1}`,
+            duration: capStr(mod?.duration || "1 Week", 60) || "1 Week",
+            difficulty,
+            description: capStr(mod?.description || "Core engineering milestones.", 2000) || "Core engineering milestones.",
+            youtube: cleanYoutube,
+            article: cleanArticle,
+            ...(rawTopics ? { topics: rawTopics } : {}),
+            ...(cleanResources ? { resources: cleanResources } : {}),
+        };
+    });
+
+    return {
+        ...rawRoadmap,
+        title: capStr(rawRoadmap.title || requestedRole || "Engineering Roadmap", 200) || "Engineering Roadmap",
+        ...(rawRoadmap.role !== undefined ? { role: capStr(rawRoadmap.role || requestedRole, 150) } : {}),
+        targetPackage: capStr(rawRoadmap.targetPackage || rawRoadmap.targetLpa || requestedPackage || "20 LPA", 80),
+        ...(rawRoadmap.targetLpa !== undefined ? { targetLpa: capStr(rawRoadmap.targetLpa || requestedPackage, 80) } : {}),
+        duration: capStr(rawRoadmap.duration || "12 Weeks", 80) || "12 Weeks",
+        level: normalizedLevel,
+        modules: sanitizedModules,
+    };
+}
 
 /**
  * Fetches user resume from Resume Service over internal network when Redis cache misses (Issue 14).
@@ -213,20 +289,31 @@ export function createGenerateRoadmapHandler({
 
             let result;
             try {
-                result = await graphInvokeFn({
-                    role,
-                    targetPackage,
-                    useResume: Boolean(useResume && activeResume),
-                    resume: activeResume || null,
-                });
+                result = await withTimeout(
+                    () =>
+                        graphInvokeFn({
+                            role: String(role).trim().slice(0, 150),
+                            targetPackage: String(targetPackage).trim().slice(0, 80),
+                            useResume: Boolean(useResume && activeResume),
+                            resume: activeResume || null,
+                        }),
+                    ROADMAP_LLM_TIMEOUT_MS,
+                    "Roadmap AI generation",
+                    504
+                );
                 await refreshLease();
             } finally {
                 clearInterval(leaseTimer);
             }
 
+            const sanitizedRoadmap = sanitizeRoadmapOutput(result?.roadmap, {
+                requestedRole: role,
+                requestedPackage: targetPackage,
+            });
+
             const roadmap = await RoadmapModel.create({
                 userId,
-                ...result.roadmap,
+                ...sanitizedRoadmap,
             });
 
             const responseSnapshot = {

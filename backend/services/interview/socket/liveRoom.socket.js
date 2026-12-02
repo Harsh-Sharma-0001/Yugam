@@ -1,4 +1,6 @@
 import { Server } from "socket.io";
+import { createAdapter } from "@socket.io/redis-adapter";
+import crypto from "crypto";
 import mongoose from "mongoose";
 import redis, {
   USER_SUSPENDED_KEY_PREFIX,
@@ -107,16 +109,100 @@ export const verifyActiveSessionAndRoom = async (
   return { valid: true, liveInterview };
 };
 
-// Debounce helper for MongoDB persistence
+// Debounce + multi-replica lock/sequence guard for MongoDB workspace flushes (Issue 28)
 const debouncedUpdates = new Map();
-const queueDbUpdate = (key, updateFn, delayMs = 500) => {
+const localFlushSeq = new Map();
+
+export const executeGuardedWorkspaceFlush = async ({
+  lockKey,
+  seqKey,
+  queuedSeq,
+  updateFn,
+  redisClient = redis,
+}) => {
+  if (queuedSeq !== undefined) {
+    const localLatest = localFlushSeq.get(seqKey || lockKey) || 0;
+    if (localLatest > queuedSeq) {
+      return { skipped: true, reason: "superseded_by_newer_local_mutation" };
+    }
+    if (seqKey && isRedisAvailable(redisClient) && typeof redisClient.get === "function") {
+      try {
+        const remoteLatest = Number(await redisClient.get(seqKey));
+        if (Number.isFinite(remoteLatest) && remoteLatest > queuedSeq) {
+          return { skipped: true, reason: "superseded_by_newer_mutation" };
+        }
+      } catch {
+        // Fall through to lock guard
+      }
+    }
+  }
+
+  const flushToken = crypto.randomUUID();
+  let lockAcquired = false;
+  const canLockWithRedis =
+    lockKey && isRedisAvailable(redisClient) && typeof redisClient.set === "function";
+
+  if (canLockWithRedis) {
+    try {
+      const lockRes = await redisClient.set(lockKey, flushToken, "PX", 2500, "NX");
+      if (lockRes !== "OK" && lockRes !== true) {
+        return { skipped: true, reason: "flush_lock_held" };
+      }
+      lockAcquired = true;
+    } catch {
+      // Proceed cleanly when Redis is unavailable
+    }
+  }
+
+  try {
+    await updateFn();
+    return { skipped: false, flushed: true };
+  } finally {
+    if (lockAcquired && typeof redisClient.get === "function" && typeof redisClient.del === "function") {
+      try {
+        const owner = await redisClient.get(lockKey);
+        if (owner === flushToken) {
+          await redisClient.del(lockKey);
+        }
+      } catch {
+        // ignore unlock cleanup error
+      }
+    }
+  }
+};
+
+export const queueDbUpdate = (key, updateFn, delayMs = 500, liveId = null) => {
   if (debouncedUpdates.has(key)) {
     clearTimeout(debouncedUpdates.get(key));
   }
+  const targetLiveId = liveId || String(key).split(":")[1] || String(key);
+  const seqKey = `workspace:flush:seq:${key}`;
+  const lockKey = `workspace:flush:${targetLiveId}`;
+  const nextLocalSeq = (localFlushSeq.get(seqKey) || 0) + 1;
+  localFlushSeq.set(seqKey, nextLocalSeq);
+
+  let seqPromise = null;
+  if (isRedisAvailable(redis) && typeof redis.incr === "function") {
+    seqPromise = redis
+      .incr(seqKey)
+      .then((val) => {
+        redis.expire?.(seqKey, 3600)?.catch?.(() => {});
+        return Number(val);
+      })
+      .catch(() => nextLocalSeq);
+  }
+
   const timer = setTimeout(async () => {
     debouncedUpdates.delete(key);
     try {
-      await updateFn();
+      const queuedSeq = seqPromise ? await seqPromise : nextLocalSeq;
+      await executeGuardedWorkspaceFlush({
+        lockKey,
+        seqKey,
+        queuedSeq,
+        updateFn,
+        redisClient: redis,
+      });
     } catch (err) {
       console.error(`Debounced DB update failed for ${key}:`, err);
     }
@@ -183,15 +269,48 @@ export const createAnswerUpdateHandler = (socket, io) => async (payload = {}) =>
       });
     }
 
-    // Debounced persistence to MongoDB (P2-07)
+    // Debounced persistence to MongoDB (P2-07 & Issue 28)
     queueDbUpdate(`answer:${liveId}:${questionIndex}`, async () => {
       await LiveInterview.updateOne(
         { _id: liveId },
         { $set: { [`questions.${questionIndex}.studentAnswer`]: answerText } }
       );
-    }, 500);
+    }, 500, liveId);
   } catch (err) {
     console.error("workspace:answer-update error:", err);
+  }
+};
+
+/**
+ * Attaches the Redis pub/sub adapter to Socket.IO for multi-replica horizontal scaling (Issue 28).
+ */
+export const attachSocketRedisAdapter = async (
+  io,
+  { redisClient = redis, adapterFactory = createAdapter } = {}
+) => {
+  if (!io || typeof redisClient?.duplicate !== "function") {
+    return null;
+  }
+
+  const pubClient = redisClient.duplicate({ lazyConnect: true });
+  const subClient = redisClient.duplicate({ lazyConnect: true });
+  pubClient.on?.("error", () => {});
+  subClient.on?.("error", () => {});
+
+  try {
+    await Promise.all([
+      typeof pubClient.connect === "function" ? pubClient.connect() : Promise.resolve(),
+      typeof subClient.connect === "function" ? subClient.connect() : Promise.resolve(),
+    ]);
+    io.adapter(adapterFactory(pubClient, subClient));
+    return { pubClient, subClient };
+  } catch (err) {
+    console.warn("Socket.IO Redis adapter warning:", err.message);
+    try {
+      pubClient.disconnect?.();
+      subClient.disconnect?.();
+    } catch {}
+    return null;
   }
 };
 
@@ -199,7 +318,7 @@ export const createAnswerUpdateHandler = (socket, io) => async (payload = {}) =>
  * Initializes and configures the Socket.IO server for real-time live interview rooms.
  * Enforces strict session verification, room-level authorization, and event-level RBAC.
  */
-export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
+export const initLiveRoomSocket = (httpServer, { redisSub, enableRedisAdapter } = {}) => {
   const io = new Server(httpServer, {
     cors: {
       origin: process.env.FRONTEND_URL || "http://localhost:5173",
@@ -208,6 +327,15 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
     },
     transports: ["websocket", "polling"],
   });
+
+  // Attach @socket.io/redis-adapter in non-test environments (or when explicitly enabled) for horizontal scaling
+  let adapterClientsPromise = null;
+  if (
+    (process.env.NODE_ENV !== "test" || enableRedisAdapter === true) &&
+    typeof redis.duplicate === "function"
+  ) {
+    adapterClientsPromise = attachSocketRedisAdapter(io, { redisClient: redis });
+  }
 
   // Subscribe to Redis auth:session-revoked Pub/Sub for immediate live socket disconnection
   const revocationHandler = createSessionRevocationHandler(io);
@@ -237,10 +365,17 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
     });
   }
 
-  io.on("close", () => {
+  io.on("close", async () => {
     try {
       subscriberClient?.disconnect?.();
     } catch {}
+    if (adapterClientsPromise) {
+      try {
+        const clients = await adapterClientsPromise;
+        clients?.pubClient?.disconnect?.();
+        clients?.subClient?.disconnect?.();
+      } catch {}
+    }
   });
 
   // Strict session verification middleware (P0-01, P1-06, Issues 03 & 21)
@@ -686,7 +821,7 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
           language,
         });
 
-        // Debounced persistence to MongoDB (P2-07)
+        // Debounced persistence to MongoDB (P2-07 & Issue 28)
         queueDbUpdate(`code:${liveId}`, async () => {
           await LiveInterview.updateOne(
             { _id: liveId },
@@ -697,7 +832,7 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
               },
             }
           );
-        }, 600);
+        }, 600, liveId);
       } catch (err) {
         console.error("workspace:code-update error:", err);
       }
@@ -722,7 +857,7 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
             { _id: liveId },
             { $set: { "sharedCode.language": language } }
           );
-        }, 500);
+        }, 500, liveId);
       } catch (err) {
         console.error("workspace:language-change error:", err);
       }
@@ -750,7 +885,7 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
           { _id: liveId },
           { $set: { "sharedCode.lastOutput": safeOutput } }
         );
-      }, 500);
+      }, 500, liveId);
     });
 
     // Workspace: Session ended by trainer
