@@ -5,8 +5,14 @@ import { app } from "../configs/firebase.js";
 import User from "../model/user.model.js";
 import CoinTransaction from "../models/CoinTransaction.js";
 import AuditLog from "../models/auditLog.model.js";
-import redis from "../../../shared/redis/redis.js";
+import redis, {
+  USER_SESSIONS_KEY_PREFIX,
+  LEGACY_USER_SESSIONS_KEY_PREFIX,
+  USER_SUSPENDED_KEY_PREFIX,
+  isUserAccountSuspended,
+} from "../../../shared/redis/redis.js";
 import { FEATURE_COIN_COSTS } from "../constants/coinPricing.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 /**
  * Executes a MongoDB operation inside a multi-document ACID session transaction.
@@ -66,10 +72,12 @@ const safeRedisReady = (client = redis) =>
 export const revokeAllUserSessions = async (userId, reason = "SESSION_REVOKED", redisClient = redis) => {
   if (!userId) return 0;
   const uid = String(userId);
+  const canonicalSetKey = `${USER_SESSIONS_KEY_PREFIX}${uid}`;
+  const legacySetKey = `${LEGACY_USER_SESSIONS_KEY_PREFIX}${uid}`;
   try {
     const [snakeSids, camelSids] = await Promise.all([
-      redisClient.smembers(`user_sessions:${uid}`).catch(() => []),
-      redisClient.smembers(`userSessions:${uid}`).catch(() => []),
+      redisClient.smembers(canonicalSetKey).catch(() => []),
+      redisClient.smembers(legacySetKey).catch(() => []),
     ]);
 
     const allSessionIds = Array.from(new Set([...(snakeSids || []), ...(camelSids || [])])).filter(Boolean);
@@ -78,10 +86,10 @@ export const revokeAllUserSessions = async (userId, reason = "SESSION_REVOKED", 
       await redisClient.del(...sessionKeys);
     }
 
-    await redisClient.del(`user_sessions:${uid}`, `userSessions:${uid}`, `resume:${uid}`);
+    await redisClient.del(canonicalSetKey, legacySetKey, `resume:${uid}`);
 
     if (reason === "ACCOUNT_SUSPENDED") {
-      await redisClient.set(`user:suspended:${uid}`, "1", "EX", 60 * 60 * 24 * 7);
+      await redisClient.set(`${USER_SUSPENDED_KEY_PREFIX}${uid}`, "1", "EX", 60 * 60 * 24 * 7);
     }
 
     await redisClient.publish(
@@ -119,7 +127,7 @@ export const login = async (req, res) => {
     // 1. If user already exists in MongoDB
     if (user) {
       // Block suspended users from creating new sessions
-      if (user.status === "suspended" || user.isSuspended === true) {
+      if (isUserAccountSuspended(user)) {
         return res.status(403).json({
           success: false,
           message: "Account suspended: Access denied. Please contact your College Administrator.",
@@ -207,7 +215,7 @@ export const login = async (req, res) => {
     }
 
     const sessionId = crypto.randomUUID();
-    const isUserSuspended = user.status === "suspended" || user.isSuspended === true;
+    const isUserSuspended = isUserAccountSuspended(user);
 
     await redis.set(
       `session:${sessionId}`,
@@ -227,11 +235,9 @@ export const login = async (req, res) => {
       60 * 60 * 24 * 7
     );
 
-    // Track active sessions in both per-user Redis sets
-    await redis.sadd(`user_sessions:${user._id}`, sessionId);
-    await redis.expire(`user_sessions:${user._id}`, 60 * 60 * 24 * 7);
-    await redis.sadd(`userSessions:${user._id}`, sessionId);
-    await redis.expire(`userSessions:${user._id}`, 60 * 60 * 24 * 7);
+    // Track active sessions in canonical user_sessions:<userId> set
+    await redis.sadd(`${USER_SESSIONS_KEY_PREFIX}${user._id}`, sessionId);
+    await redis.expire(`${USER_SESSIONS_KEY_PREFIX}${user._id}`, 60 * 60 * 24 * 7);
 
     res.cookie("session", sessionId, {
       httpOnly: true,
@@ -261,8 +267,8 @@ export const logout = async (req, res) => {
             if (revokeAll) {
               await revokeAllUserSessions(sessionData.userId, "USER_LOGOUT_ALL");
             } else {
-              await redis.srem(`user_sessions:${sessionData.userId}`, sessionId);
-              await redis.srem(`userSessions:${sessionData.userId}`, sessionId);
+              await redis.srem(`${USER_SESSIONS_KEY_PREFIX}${sessionData.userId}`, sessionId);
+              await redis.srem(`${LEGACY_USER_SESSIONS_KEY_PREFIX}${sessionData.userId}`, sessionId);
             }
           }
         } catch (e) {
@@ -283,10 +289,8 @@ export const logout = async (req, res) => {
       message: revokeAll ? "Logged out from all sessions successfully" : "Logged out successfully",
     });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    console.error("logout error:", error);
+    return sendSanitizedError(res, error, "Logout failed.");
   }
 };
 
@@ -315,10 +319,8 @@ export const logoutAll = async (req, res) => {
       message: "All active sessions have been revoked.",
     });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    console.error("logout error:", error);
+    return sendSanitizedError(res, error, "Logout failed.");
   }
 };
 
@@ -351,8 +353,8 @@ export const syncFullUserDataInRedis = async (userId, updatedUser, specificSessi
       }
     }
 
-    const snakeKey = `user_sessions:${userId}`;
-    const camelKey = `userSessions:${userId}`;
+    const snakeKey = `${USER_SESSIONS_KEY_PREFIX}${userId}`;
+    const camelKey = `${LEGACY_USER_SESSIONS_KEY_PREFIX}${userId}`;
     const [snakeSids, camelSids] = await Promise.all([
       redis.smembers(snakeKey).catch(() => []),
       redis.smembers(camelKey).catch(() => []),
@@ -511,10 +513,7 @@ export const useInterviewCoins = async (req, res) => {
       });
     }
     console.error("useInterviewCoins error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to process interview coins.");
   }
 };
 
@@ -621,10 +620,7 @@ export const addCoins = async (req, res) => {
       });
     }
     console.error("addCoins error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to add coins.");
   }
 };
 
@@ -742,10 +738,7 @@ export const deductFeatureCoins = async (req, res) => {
       });
     }
     console.error("deductFeatureCoins error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to deduct feature coins.");
   }
 };
 
@@ -885,10 +878,7 @@ export const refundFeatureCoins = async (req, res) => {
       });
     }
     console.error("refundFeatureCoins error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to refund feature coins.");
   }
 };
 
@@ -928,10 +918,7 @@ export const refundUserCoins = async (req, res) => {
     return refundFeatureCoins(req, res);
   } catch (error) {
     console.error("refundUserCoins error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to refund user coins.");
   }
 };
 
@@ -956,17 +943,14 @@ export const getUserById = async (req, res) => {
         role: user.role || "student",
         institutionId: user.institutionId || "DEFAULT_COLLEGE",
         status: user.status || "active",
-        isSuspended: user.status === "suspended" || Boolean(user.isSuspended),
+        isSuspended: isUserAccountSuspended(user),
         permissions: user.permissions || [],
         profile: user.profile || {},
       },
     });
   } catch (error) {
     console.error("getUserById error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendSanitizedError(res, error, "Failed to fetch user.");
   }
 };
 
@@ -1102,7 +1086,7 @@ export const updateProfile = async (req, res) => {
     });
   } catch (error) {
     console.error("updateProfile error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to update profile.");
   }
 };
 
@@ -1169,7 +1153,7 @@ export const verifyStudentAcademics = async (req, res) => {
     });
   } catch (error) {
     console.error("verifyStudentAcademics error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to verify student academics.");
   }
 };
 
@@ -1243,16 +1227,16 @@ export const updateUserRole = async (req, res) => {
       details: { newRole: targetUser.role, permissions: targetUser.permissions, status: targetUser.status },
     });
 
-    if (targetUser.status === "suspended" || targetUser.isSuspended === true) {
+    if (isUserAccountSuspended(targetUser)) {
       await revokeAllUserSessions(targetUser._id, "ACCOUNT_SUSPENDED");
     } else if (role && role !== previousRole) {
       if (previousStatus === "suspended" && targetUser.status === "active") {
-        await redis.del(`user:suspended:${targetUser._id}`).catch(() => {});
+        await redis.del(`${USER_SUSPENDED_KEY_PREFIX}${targetUser._id}`).catch(() => {});
       }
       await revokeAllUserSessions(targetUser._id, "ROLE_CHANGED");
     } else {
       if (previousStatus === "suspended" && targetUser.status === "active") {
-        await redis.del(`user:suspended:${targetUser._id}`).catch(() => {});
+        await redis.del(`${USER_SUSPENDED_KEY_PREFIX}${targetUser._id}`).catch(() => {});
       }
       await syncFullUserDataInRedis(targetUser._id, targetUser);
     }
@@ -1264,7 +1248,7 @@ export const updateUserRole = async (req, res) => {
     });
   } catch (error) {
     console.error("updateUserRole error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to update user role.");
   }
 };
 
@@ -1368,7 +1352,7 @@ export const provisionUsers = async (req, res) => {
     });
   } catch (error) {
     console.error("provisionUsers error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to provision users.");
   }
 };
 
@@ -1404,7 +1388,7 @@ export const getInstitutionUsers = async (req, res) => {
     });
   } catch (error) {
     console.error("getInstitutionUsers error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve institution users.");
   }
 };
 
@@ -1430,7 +1414,7 @@ export const getPendingVerifications = async (req, res) => {
     });
   } catch (error) {
     console.error("getPendingVerifications error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve pending verifications.");
   }
 };
 
@@ -1454,7 +1438,7 @@ export const getAuditLogs = async (req, res) => {
     });
   } catch (error) {
     console.error("getAuditLogs error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve audit logs.");
   }
 };
 
@@ -1481,7 +1465,7 @@ export const getInternalStudents = async (req, res) => {
     });
   } catch (error) {
     console.error("getInternalStudents error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve students.");
   }
 };
 
@@ -1511,7 +1495,7 @@ export const createInternalAuditLog = async (req, res) => {
     });
   } catch (error) {
     console.error("createInternalAuditLog error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to create audit log.");
   }
 };
 

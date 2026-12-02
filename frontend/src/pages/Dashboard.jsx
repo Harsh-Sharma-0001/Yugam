@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 import Sidebar from "../components/Sidebar";
 import Statbox from "../components/Statbox";
 import InterviewGraph from "../components/InterviewGraph";
@@ -175,7 +175,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     (user?.institutionId && user.institutionId !== "DEFAULT_COLLEGE" ? user.institutionId : "DEFAULT_COLLEGE");
 
   // Load User Data with Robust Auth Status Checking (P2-10, P2-11)
-  const fetchUser = async () => {
+  const fetchUser = useCallback(async () => {
     try {
       const authRes = await checkAuthStatus();
       if (authRes.status === AUTH_STATUS.AUTHENTICATED && authRes.user) {
@@ -189,10 +189,10 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     } catch (e) {
       console.error("Dashboard fetchUser error:", e);
     }
-  };
+  }, [setAppUser]);
 
   // Load Interviews Data
-  const fetchInterviews = async () => {
+  const fetchInterviews = useCallback(async () => {
     try {
       const response = await getAllInterviews();
       if (response) {
@@ -210,10 +210,10 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     } catch (err) {
       console.error("Dashboard fetchInterviews error:", err);
     }
-  };
+  }, []);
 
   // Load Tasks
-  const fetchTasksList = async () => {
+  const fetchTasksList = useCallback(async () => {
     try {
       const res = await getTasks();
       if (res?.success) {
@@ -222,10 +222,10 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     } catch (e) {
       console.error("fetchTasksList error:", e);
     }
-  };
+  }, []);
 
   // Load Scheduled Interviews
-  const fetchScheduledList = async () => {
+  const fetchScheduledList = useCallback(async () => {
     try {
       const res = await getScheduledInterviews();
       if (res?.scheduledInterviews) {
@@ -234,7 +234,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     } catch (e) {
       console.error("fetchScheduledList error:", e);
     }
-  };
+  }, []);
 
   // Delete / Cancel a Scheduled Interview (Admin & Trainer)
   const handleDeleteScheduled = async (id) => {
@@ -254,7 +254,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
   };
 
   // Load Institution Directory & Pending Verifications (For Admin & Trainer)
-  const fetchInstitutionalData = async () => {
+  const fetchInstitutionalData = useCallback(async () => {
     if (role !== "admin" && role !== "trainer") return;
     try {
       const [studentsRes, trainersRes, pendingRes] = await Promise.all([
@@ -269,7 +269,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     } catch (e) {
       console.error("fetchInstitutionalData error:", e);
     }
-  };
+  }, [role]);
 
   useEffect(() => {
     let active = true;
@@ -283,10 +283,10 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [fetchUser, fetchInterviews, fetchTasksList, fetchScheduledList]);
 
   useEffect(() => {
-    if (user?.role === "admin" || user?.role === "trainer") {
+    if (role === "admin" || role === "trainer") {
       let active = true;
       Promise.resolve().then(() => {
         if (active) {
@@ -297,7 +297,7 @@ function Dashboard({ user: propUser, setUser: setAppUser }) {
         active = false;
       };
     }
-  }, [user]);
+  }, [role, fetchInstitutionalData]);
 
   const handleLogout = async () => {
     try {

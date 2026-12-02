@@ -9,6 +9,7 @@ import ScheduledInterview from "../models/scheduledInterview.model.js";
 import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { getInterviewCacheKey, invalidateInterviewCache, clampScore } from "../utils/cacheKeys.js";
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 export const startInterview = async (req, res) => {
     let reservationId;
@@ -122,9 +123,7 @@ export const startInterview = async (req, res) => {
             refundedBalance = refundRes?.interviewCoin;
         }
 
-        return res.status(500).json({
-            success: false,
-            message: error.message || "Failed to start interview",
+        return sendSanitizedError(res, error, "Failed to start interview", 500, {
             interviewCoin: refundedBalance,
         });
     }
@@ -383,10 +382,7 @@ export const submitAnswer = async (req, res) => {
         }
     } catch (error) {
         console.error("submitAnswer error:", error);
-        return res.status(500).json({
-            success: false,
-            message: error.message || "Failed to submit answer.",
-        });
+        return sendSanitizedError(res, error, "Failed to submit answer.");
     }
 };
 
@@ -597,10 +593,7 @@ export const getInterview = async (req, res) => {
         });
     } catch (error) {
         console.error("getInterview error:", error);
-        return res.status(500).json({
-            success: false,
-            message: error.message,
-        });
+        return sendSanitizedError(res, error, "Failed to fetch interview.");
     }
 };
 
@@ -890,10 +883,7 @@ export const getAllInterviews = async (req, res) => {
 
     } catch (error) {
         console.error("getAllInterviews error:", error);
-        return res.status(500).json({
-            success: false,
-            message: error.message,
-        });
+        return sendSanitizedError(res, error, "Failed to fetch interviews.");
     }
 };
 

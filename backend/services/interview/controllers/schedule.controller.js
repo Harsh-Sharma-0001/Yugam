@@ -1,6 +1,54 @@
 import mongoose from "mongoose";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
-import { enqueueInterviewNotifications } from "../services/email.service.js";
+import {
+  enqueueInterviewNotifications,
+  triggerPendingNotificationsDispatch,
+} from "../services/email.service.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
+
+/**
+ * Executes schedule mutation + EmailNotification outbox write inside a single MongoDB ACID
+ * transaction (Concern 6), falling back cleanly only when standalone topology / test mocks lack transactions.
+ */
+async function runWithScheduleTransaction(operation) {
+  let session = null;
+  let transactionStarted = false;
+  try {
+    session = await mongoose.startSession();
+    session.startTransaction();
+    transactionStarted = true;
+    const result = await operation(session);
+    await session.commitTransaction();
+    return result;
+  } catch (err) {
+    if (transactionStarted && session) {
+      try {
+        await session.abortTransaction();
+      } catch {
+        // ignore abort cleanup error
+      }
+    }
+    const isUnsupportedTopology =
+      !transactionStarted &&
+      (err?.code === 20 ||
+        err?.codeName === "IllegalOperation" ||
+        /transaction numbers are only allowed on a replica set member or mongos/i.test(err?.message || "") ||
+        typeof mongoose.startSession !== "function");
+
+    if (isUnsupportedTopology) {
+      return await operation(null);
+    }
+    throw err;
+  } finally {
+    if (session) {
+      try {
+        await session.endSession();
+      } catch {
+        // ignore endSession cleanup error
+      }
+    }
+  }
+}
 
 /**
  * Helper to fetch institution students from auth service
@@ -134,16 +182,21 @@ export const scheduleInterview = async (req, res) => {
         };
       });
 
-      const createdRecords = await ScheduledInterview.insertMany(recordsToInsert);
-
-      // Asynchronously enqueue transactional email notifications for section students
-      enqueueInterviewNotifications({
-        schedules: createdRecords,
-        type: "INTERVIEW_SCHEDULED",
-        version: 1,
-      }).catch((err) => {
-        console.error("Failed to enqueue section interview notifications:", err.message);
+      const createdRecords = await runWithScheduleTransaction(async (session) => {
+        const inserted = await ScheduledInterview.insertMany(
+          recordsToInsert,
+          session ? { session } : {}
+        );
+        await enqueueInterviewNotifications({
+          schedules: inserted,
+          type: "INTERVIEW_SCHEDULED",
+          version: 1,
+          session,
+        });
+        return inserted;
       });
+
+      triggerPendingNotificationsDispatch();
 
       return res.status(201).json({
         success: true,
@@ -211,34 +264,43 @@ export const scheduleInterview = async (req, res) => {
       "";
     const finalCollegeName = !isSlug(resolvedCollege) ? resolvedCollege.trim() : "";
 
-    const scheduled = await ScheduledInterview.create({
-      institutionId,
-      collegeName: finalCollegeName,
-      mode,
-      studentId: finalStudentId,
-      studentName: finalStudentName,
-      studentEmail: finalStudentEmail,
-      studentRollNumber: finalStudentRoll,
-      section: finalSection,
-      trainerId,
-      trainerName,
-      role: role.trim(),
-      interviewType,
-      experience,
-      scheduledAt: scheduledDate,
-      durationMinutes: Number(durationMinutes) || 45,
-      instructions: instructions.trim(),
-      status: "scheduled",
+    const scheduled = await runWithScheduleTransaction(async (session) => {
+      const [createdDoc] = await ScheduledInterview.create(
+        [
+          {
+            institutionId,
+            collegeName: finalCollegeName,
+            mode,
+            studentId: finalStudentId,
+            studentName: finalStudentName,
+            studentEmail: finalStudentEmail,
+            studentRollNumber: finalStudentRoll,
+            section: finalSection,
+            trainerId,
+            trainerName,
+            role: role.trim(),
+            interviewType,
+            experience,
+            scheduledAt: scheduledDate,
+            durationMinutes: Number(durationMinutes) || 45,
+            instructions: instructions.trim(),
+            status: "scheduled",
+          },
+        ],
+        session ? { session } : undefined
+      );
+
+      await enqueueInterviewNotifications({
+        schedules: [createdDoc],
+        type: "INTERVIEW_SCHEDULED",
+        version: 1,
+        session,
+      });
+
+      return createdDoc;
     });
 
-    // Asynchronously enqueue transactional email notification
-    enqueueInterviewNotifications({
-      schedules: [scheduled],
-      type: "INTERVIEW_SCHEDULED",
-      version: 1,
-    }).catch((err) => {
-      console.error("Failed to enqueue individual interview notification:", err.message);
-    });
+    triggerPendingNotificationsDispatch();
 
     return res.status(201).json({
       success: true,
@@ -248,7 +310,7 @@ export const scheduleInterview = async (req, res) => {
     });
   } catch (error) {
     console.error("scheduleInterview error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to schedule interview.");
   }
 };
 
@@ -314,7 +376,7 @@ export const getScheduledInterviews = async (req, res) => {
     });
   } catch (error) {
     console.error("getScheduledInterviews error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve scheduled interviews.");
   }
 };
 
@@ -363,25 +425,29 @@ export const updateScheduleStatus = async (req, res) => {
       scheduled.instructions = instructions.trim();
     }
 
-    await scheduled.save();
+    await runWithScheduleTransaction(async (session) => {
+      await scheduled.save(session ? { session } : undefined);
 
-    // Trigger email notification if cancelled or rescheduled
-    if (isStatusChangedToCancelled) {
-      enqueueInterviewNotifications({
-        schedules: [scheduled],
-        type: "INTERVIEW_CANCELLED",
-        version: Date.now(),
-      }).catch((err) => {
-        console.error("Failed to enqueue cancellation notification:", err.message);
-      });
-    } else if (isRescheduled && scheduled.status !== "cancelled") {
-      enqueueInterviewNotifications({
-        schedules: [scheduled],
-        type: "INTERVIEW_RESCHEDULED",
-        version: Date.now(),
-      }).catch((err) => {
-        console.error("Failed to enqueue reschedule notification:", err.message);
-      });
+      // Enqueue transactional notification inside the same MongoDB transaction (Concern 6)
+      if (isStatusChangedToCancelled) {
+        await enqueueInterviewNotifications({
+          schedules: [scheduled],
+          type: "INTERVIEW_CANCELLED",
+          version: Date.now(),
+          session,
+        });
+      } else if (isRescheduled && scheduled.status !== "cancelled") {
+        await enqueueInterviewNotifications({
+          schedules: [scheduled],
+          type: "INTERVIEW_RESCHEDULED",
+          version: Date.now(),
+          session,
+        });
+      }
+    });
+
+    if (isStatusChangedToCancelled || (isRescheduled && scheduled.status !== "cancelled")) {
+      triggerPendingNotificationsDispatch();
     }
 
     return res.status(200).json({
@@ -391,7 +457,7 @@ export const updateScheduleStatus = async (req, res) => {
     });
   } catch (error) {
     console.error("updateScheduleStatus error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to update scheduled interview.");
   }
 };
 
@@ -437,7 +503,7 @@ export const getScheduleById = async (req, res) => {
     });
   } catch (error) {
     console.error("getScheduleById error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve scheduled session.");
   }
 };
 
@@ -477,16 +543,19 @@ export const deleteScheduledInterview = async (req, res) => {
       });
     }
 
-    await ScheduledInterview.findByIdAndDelete(id);
+    await runWithScheduleTransaction(async (session) => {
+      await ScheduledInterview.findByIdAndDelete(id, session ? { session } : undefined);
 
-    // Asynchronously notify candidate of cancellation on deletion
-    enqueueInterviewNotifications({
-      schedules: [scheduled],
-      type: "INTERVIEW_CANCELLED",
-      version: Date.now(),
-    }).catch((err) => {
-      console.error("Failed to enqueue deletion cancellation notification:", err.message);
+      // Enqueue transactional cancellation notification inside same transaction (Concern 6)
+      await enqueueInterviewNotifications({
+        schedules: [scheduled],
+        type: "INTERVIEW_CANCELLED",
+        version: Date.now(),
+        session,
+      });
     });
+
+    triggerPendingNotificationsDispatch();
 
     // Asynchronously log to auth service AuditLog
     const authServiceUrl = process.env.AUTH_SERVICE_URL || "http://localhost:8001";
@@ -523,6 +592,6 @@ export const deleteScheduledInterview = async (req, res) => {
     });
   } catch (error) {
     console.error("deleteScheduledInterview error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to remove scheduled interview.");
   }
 };

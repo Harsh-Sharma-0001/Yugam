@@ -5,6 +5,7 @@ import redis from "../../../shared/redis/redis.js";
 import llm from "../config/llm.js";
 import { isGibberishOrEmpty } from "../utils/answerValidator.js";
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 /**
  * Real-time Groq LLM evaluation for a candidate's answer and submitted code.
@@ -223,7 +224,7 @@ export const joinLiveRoom = async (req, res) => {
     });
   } catch (error) {
     console.error("joinLiveRoom error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to join live interview room.");
   }
 };
 
@@ -433,7 +434,7 @@ export const completeLiveRoom = async (req, res) => {
     });
   } catch (error) {
     console.error("completeLiveRoom error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to complete live interview room.");
   }
 };
 
@@ -549,7 +550,7 @@ export const getLiveRoomReport = async (req, res) => {
     });
   } catch (error) {
     console.error("getLiveRoomReport error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve live interview report.");
   }
 };
 
@@ -659,7 +660,7 @@ export const getLiveRoomBySchedule = async (req, res) => {
     });
   } catch (error) {
     console.error("getLiveRoomBySchedule error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve live interview room.");
   }
 };
 
@@ -685,7 +686,7 @@ export const leaveLiveRoom = async (req, res) => {
     });
   } catch (error) {
     console.error("leaveLiveRoom error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to leave live interview room.");
   }
 };
 
@@ -813,10 +814,7 @@ export function createGetLiveIceServersHandler({
       });
     } catch (error) {
       console.error("getLiveIceServers error:", error);
-      return res.status(500).json({
-        success: false,
-        message: process.env.NODE_ENV === "production" ? "Internal server error" : error.message,
-      });
+      return sendSanitizedError(res, error, "Failed to generate ICE server credentials.");
     }
   };
 }

@@ -6,7 +6,7 @@ import billingRouter from "./routes/billing.route.js";
 import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
 import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 import redis from "../../shared/redis/redis.js";
-import { reconcilePendingOrders } from "./controllers/billing.controller.js";
+import { reconcilePendingOrders, reconcileOlderPendingOrders } from "./controllers/billing.controller.js";
 
 const app = express();
 app.use(
@@ -63,6 +63,15 @@ const startServer = async () => {
                     }
                 }, 60_000);
                 reconciliationInterval.unref();
+
+                const slowReconciliationInterval = setInterval(async () => {
+                    try {
+                        await reconcileOlderPendingOrders();
+                    } catch (err) {
+                        console.warn("Billing slow reconciliation background worker warning:", err.message);
+                    }
+                }, 60 * 60 * 1000);
+                slowReconciliationInterval.unref();
             }
         });
     } catch (error) {

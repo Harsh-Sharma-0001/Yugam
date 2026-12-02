@@ -29,9 +29,17 @@ const billingSchema = new mongoose.Schema({
 
     status: {
       type: String,
-      enum: ["created", "processing", "paid", "failed"],
+      enum: ["created", "processing", "paid", "failed", "expired"],
       default: "created",
       index: true,
+    },
+    failedPaymentIds: {
+      type: [String],
+      default: [],
+    },
+    lastPaymentError: {
+      type: String,
+      default: null,
     },
     processingStartedAt: Date,
     paidAt: Date,

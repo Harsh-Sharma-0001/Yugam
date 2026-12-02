@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import maleVideo from "../../assets/male-ai.mp4"
 import femaleVideo from "../../assets/female-ai.mp4"
 import { AnimatePresence, motion } from "motion/react"
@@ -176,38 +176,60 @@ function Step2interview({ interviewData = {}, user }) {
 
   },[])
 
-  const speakText = (text)=>
-    new Promise((resolve)=>{
-      if (!window.speechSynthesis || !selectedVoice || !text?.trim()) { resolve(); return; }
-
-      window.speechSynthesis.cancel()
-
-      setTimeout(()=>{
-        const utter = new SpeechSynthesisUtterance(text.replace(/,/g, ", ... ").replace(/\./g, ". ... "))
-        utter.voice  = selectedVoice;
-        utter.rate   = 0.92;
-        utter.pitch  = 1.05;
-        utter.volume = 1;
-        utter.onstart=()=>{
-          setIsAIPlaying(true)
-          stopMic()
-          aiVideoRef.current?.play()
-        }
-        utter.onend=()=>{
-          aiVideoRef.current?.pause()
-          setIsAIPlaying(false)
-          if(micOnRef.current) startMic()
-            setTimeout(()=>{ setSubtitle("");resolve() },300)
-        }
-        setSubtitle(text)
-        window.speechSynthesis.speak(utter)
-      },150)
-    
-    })
-  
+  const answerRef = useRef(answer);
+  const introStartedRef = useRef(false);
+  const lastSpokenQuestionRef = useRef("");
+  const autoSubmittedIndexRef = useRef(-1);
 
   useEffect(() => {
-    if (!selectedVoice || introSpoken) return;
+    answerRef.current = answer;
+  }, [answer]);
+
+  const speakText = useCallback(
+    (text) =>
+      new Promise((resolve) => {
+        if (!window.speechSynthesis || !selectedVoice || !text?.trim()) {
+          resolve();
+          return;
+        }
+
+        window.speechSynthesis.cancel();
+
+        setTimeout(() => {
+          const utter = new SpeechSynthesisUtterance(
+            text.replace(/,/g, ", ... ").replace(/\./g, ". ... ")
+          );
+          utter.voice = selectedVoice;
+          utter.rate = 0.92;
+          utter.pitch = 1.05;
+          utter.volume = 1;
+          utter.onstart = () => {
+            setIsAIPlaying(true);
+            stopMic();
+            aiVideoRef.current?.play();
+          };
+          utter.onend = () => {
+            aiVideoRef.current?.pause();
+            setIsAIPlaying(false);
+            if (micOnRef.current) startMic();
+            setTimeout(() => {
+              setSubtitle("");
+              resolve();
+            }, 300);
+          };
+          setSubtitle(text);
+          window.speechSynthesis.speak(utter);
+        }, 150);
+      }),
+    [selectedVoice]
+  );
+
+  useEffect(() => {
+    if (!selectedVoice || introSpoken || introStartedRef.current) return;
+    introStartedRef.current = true;
+    const initialQuestionText = question?.question || "";
+    lastSpokenQuestionRef.current = initialQuestionText;
+
     const runIntro = async () => {
       setIntroSpoken(true);
       await new Promise((r) => setTimeout(r, 1200));
@@ -217,15 +239,18 @@ function Step2interview({ interviewData = {}, user }) {
         await speakText(`Welcome ${candidateFirstName}! Let's begin your interview.`);
       }
       await new Promise((r) => setTimeout(r, 900));
-      if (question?.question) {
-        await speakText(question.question);
+      if (initialQuestionText) {
+        await speakText(initialQuestionText);
       }
     };
     runIntro();
-  }, [selectedVoice]);
+  }, [selectedVoice, introSpoken, candidateFirstName, currentIndex, question?.question, speakText]);
 
   useEffect(() => {
     if (!selectedVoice || !introSpoken || !question?.question) return;
+    if (lastSpokenQuestionRef.current === question.question) return;
+    lastSpokenQuestionRef.current = question.question;
+
     const speakQuestion = async () => {
       await new Promise((r) => setTimeout(r, 900));
       if (question?.question) {
@@ -233,13 +258,15 @@ function Step2interview({ interviewData = {}, user }) {
       }
     };
     speakQuestion();
-  }, [question]);
+  }, [question?.question, selectedVoice, introSpoken, speakText]);
 
   useEffect(() => {
-    if (timeLeft !== 0) return;
+    if (timeLeft !== 0 || autoSubmittedIndexRef.current === currentIndex) return;
+    autoSubmittedIndexRef.current = currentIndex;
+
     const autoSubmit = async () => {
       await speakText("Time is up. Submitting your answer now.");
-      const finalAnswer = answer.trim() || "No answer provided. Time over.";
+      const finalAnswer = answerRef.current.trim() || "No answer provided. Time over.";
 
       setLoading(true);
       setSubmitError(null);
@@ -251,6 +278,7 @@ function Step2interview({ interviewData = {}, user }) {
       });
 
       if (!res || !res.success) {
+        autoSubmittedIndexRef.current = -1;
         setLoading(false);
         setSubmitError(res?.message || "Failed to submit answer. Please retry.");
         return;
@@ -285,7 +313,7 @@ function Step2interview({ interviewData = {}, user }) {
     };
 
     autoSubmit();
-  }, [timeLeft]);
+  }, [timeLeft, currentIndex, interviewData?.interviewId, navigate, speakText]);
 
   const submit = async () => {
     if (!answer.trim() || loading) return;

@@ -1,5 +1,8 @@
 import mongoose from "mongoose";
-import redis from "../../../shared/redis/redis.js";
+import redis, {
+  USER_SUSPENDED_KEY_PREFIX,
+  isUserAccountSuspended,
+} from "../../../shared/redis/redis.js";
 import User from "../model/user.model.js";
 
 const isRedisAvailable = (client) =>
@@ -23,8 +26,7 @@ export const requireRole = (...allowedRoles) => {
       let institutionId = req.headers["x-institution-id"];
       let isSuspended =
         req.headers["x-user-suspended"] === "true" ||
-        req.user?.isSuspended === true ||
-        req.user?.status === "suspended";
+        isUserAccountSuspended(req.user);
       const gatewaySecret = req.headers["x-gateway-secret"];
 
       const isGatewayTrusted =
@@ -53,10 +55,7 @@ export const requireRole = (...allowedRoles) => {
         userId = sessionData.userId;
         role = sessionData.role || "student";
         institutionId = sessionData.institutionId || "DEFAULT_COLLEGE";
-        isSuspended =
-          isSuspended ||
-          sessionData.isSuspended === true ||
-          sessionData.status === "suspended";
+        isSuspended = isSuspended || isUserAccountSuspended(sessionData);
         req.user = sessionData;
       }
 
@@ -76,7 +75,7 @@ export const requireRole = (...allowedRoles) => {
 
       // Live Redis suspension check
       if (isRedisAvailable(redis)) {
-        const suspendedFlag = await redis.get(`user:suspended:${userId}`);
+        const suspendedFlag = await redis.get(`${USER_SUSPENDED_KEY_PREFIX}${userId}`);
         if (suspendedFlag) {
           return res.status(403).json({
             success: false,
@@ -88,7 +87,7 @@ export const requireRole = (...allowedRoles) => {
       // Live DB suspension check when MongoDB is connected (or stubbed in tests)
       if (isMongoAvailable(User) && mongoose.Types.ObjectId.isValid(String(userId))) {
         const dbUser = await User.findById(userId).select("status isSuspended").lean();
-        if (dbUser && (dbUser.status === "suspended" || dbUser.isSuspended === true)) {
+        if (isUserAccountSuspended(dbUser)) {
           return res.status(403).json({
             success: false,
             message: "Account suspended: Access denied.",

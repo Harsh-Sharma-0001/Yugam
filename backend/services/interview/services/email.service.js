@@ -154,6 +154,7 @@ export function createEnqueueInterviewNotifications({
     schedules = [],
     type = "INTERVIEW_SCHEDULED",
     version = 1,
+    session = null,
   } = {}) => {
     const scheduleList = Array.isArray(schedules) ? schedules : [schedules];
     if (scheduleList.length === 0) return [];
@@ -238,14 +239,15 @@ export function createEnqueueInterviewNotifications({
           nextRetryAt: isVerified ? new Date() : new Date(Date.now() + 60_000),
         };
 
-        // Durable outbox persistence (Issue 18): propagate DB errors rather than swallowing silently
+        // Durable outbox persistence (Issue 18 & Concern 6): attach session when running inside MongoDB transaction
+        const updateOptions = session ? { upsert: true, session } : { upsert: true };
         const result = await EmailNotificationModel.updateOne(
           { idempotencyKey },
           { $setOnInsert: notificationDoc },
-          { upsert: true }
+          updateOptions
         );
 
-        if (result.upsertedCount > 0) {
+        if (result.upsertedCount > 0 || result.upsertedId) {
           enqueuedDocs.push(notificationDoc);
         }
       }
@@ -253,14 +255,16 @@ export function createEnqueueInterviewNotifications({
       console.log("[EmailService] Enqueued", enqueuedDocs.length, "notification(s)");
     }
 
-    // Trigger non-blocking asynchronous processor pass for immediately verified jobs
-    (async () => {
-      try {
-        await processPendingFn();
-      } catch (procErr) {
-        console.warn("processPendingNotifications background pass warning:", procErr.message);
-      }
-    })();
+    // Only auto-dispatch immediately when NOT bound to an uncommitted MongoDB transaction (Concern 6)
+    if (!session) {
+      (async () => {
+        try {
+          await processPendingFn();
+        } catch (procErr) {
+          console.warn("processPendingNotifications background pass warning:", procErr.message);
+        }
+      })();
+    }
 
     return enqueuedDocs;
   };
@@ -419,3 +423,9 @@ export const processPendingNotifications = createProcessPendingNotifications();
 export const enqueueInterviewNotifications = createEnqueueInterviewNotifications({
   processPendingFn: processPendingNotifications,
 });
+
+export function triggerPendingNotificationsDispatch() {
+  processPendingNotifications().catch((procErr) => {
+    console.warn("processPendingNotifications background pass warning:", procErr.message);
+  });
+}

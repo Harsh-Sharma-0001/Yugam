@@ -1,5 +1,6 @@
 import { validateCodeboxPayload } from "../utils/codebox.js";
 import redis from "../../../shared/redis/redis.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 export const CODE_RATE_LIMIT_LUA = `
 local c = redis.call('INCR', KEYS[1])
@@ -154,10 +155,7 @@ export function createRunCodeHandler({
         });
       }
 
-      return res.status(500).json({
-        success: false,
-        message: process.env.NODE_ENV === "production" ? "Internal server error" : (error?.message || "Failed to submit code for execution."),
-      });
+      return sendSanitizedError(res, error, "Failed to submit code for execution.");
     }
   };
 }
@@ -254,10 +252,7 @@ export function createGetExecutionStatusHandler({
         });
       }
 
-      return res.status(500).json({
-        success: false,
-        message: process.env.NODE_ENV === "production" ? "Internal server error" : (error?.message || "Failed to retrieve execution status."),
-      });
+      return sendSanitizedError(res, error, "Failed to retrieve execution status.");
     }
   };
 }

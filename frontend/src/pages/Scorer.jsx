@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -20,9 +20,13 @@ import {
 } from 'react-icons/fi';
 import { useDispatch, useSelector } from 'react-redux';
 import { PolarAngleAxis, RadialBar, RadialBarChart } from 'recharts';
-import api from '../utils/axios';
 import { setResume } from '../redux/resumeSlice';
-import { getResumeRoles } from '../apis/resume.api';
+import { getResumeRoles, uploadResumeApi } from '../apis/resume.api';
+
+const createIdempotencyKey = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 // --------------------------------------------------
 // CONSTANTS & BENCHMARKS
@@ -238,6 +242,8 @@ function Scorer({ setUser }) {
   // --------------------------------------------------
   // UPLOAD & ANALYZE
   // --------------------------------------------------
+  const submissionKeyRef = useRef({ signature: '', key: '' });
+
   const uploadResume = async () => {
     if (loading) return;
 
@@ -252,6 +258,14 @@ function Scorer({ setUser }) {
       return;
     }
 
+    const signature = `${file.name}:${file.size}:${file.lastModified}:${targetRole}`;
+    if (submissionKeyRef.current.signature !== signature || !submissionKeyRef.current.key) {
+      submissionKeyRef.current = {
+        signature,
+        key: createIdempotencyKey(),
+      };
+    }
+
     try {
       setLoading(true);
       setError('');
@@ -260,13 +274,15 @@ function Scorer({ setUser }) {
       formData.append('resume', file);
       formData.append('targetRole', targetRole);
 
-      const response = await api.post('/api/resume/upload', formData);
+      const resData = await uploadResumeApi(formData, {
+        idempotencyKey: submissionKeyRef.current.key,
+      });
 
-      if (!response.data?.success || !response.data?.data) {
-        throw new Error(response.data?.message || 'Resume analysis failed.');
+      if (!resData?.success || !resData?.data) {
+        throw new Error(resData?.message || 'Resume analysis failed.');
       }
 
-      const analyzedResume = response.data.data;
+      const analyzedResume = resData.data;
 
       if (!analyzedResume.roleSkillAnalysis) {
         throw new Error(
@@ -276,13 +292,14 @@ function Scorer({ setUser }) {
 
       dispatch(setResume(analyzedResume));
 
-      if (typeof response.data?.interviewCoin === 'number') {
+      if (typeof resData?.interviewCoin === 'number') {
         setUser((prev) => ({
           ...prev,
-          interviewCoin: response.data.interviewCoin,
+          interviewCoin: resData.interviewCoin,
         }));
       }
 
+      submissionKeyRef.current = { signature: '', key: '' };
       setFile(null);
     } catch (err) {
       console.error('Resume Upload Error:', err);
@@ -305,6 +322,7 @@ function Scorer({ setUser }) {
   };
 
   const handleReupload = () => {
+    submissionKeyRef.current = { signature: '', key: '' };
     dispatch(setResume(null));
     setFile(null);
     setError('');

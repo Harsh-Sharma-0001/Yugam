@@ -25,6 +25,31 @@ export function useRoomSocket({
   const [isPeerInRoom, setIsPeerInRoom] = useState(false);
   const [participants, setParticipants] = useState([]);
   const socketRef = useRef(null);
+  const callbacksRef = useRef({
+    onRemoteStream,
+    onPeerConnected,
+    onQuestionPushed,
+    onActiveQuestionSwitched,
+    onAnswerUpdated,
+    onCodeUpdated,
+    onCodeOutput,
+    onSessionEnded,
+    onCallEnded,
+  });
+
+  useEffect(() => {
+    callbacksRef.current = {
+      onRemoteStream,
+      onPeerConnected,
+      onQuestionPushed,
+      onActiveQuestionSwitched,
+      onAnswerUpdated,
+      onCodeUpdated,
+      onCodeOutput,
+      onSessionEnded,
+      onCallEnded,
+    };
+  });
 
   useEffect(() => {
     if (!roomId) return;
@@ -60,8 +85,8 @@ export function useRoomSocket({
       // Handle remote media track arrival
       pc.ontrack = (event) => {
         if (event.streams && event.streams[0]) {
-          if (onRemoteStream) onRemoteStream(event.streams[0]);
-          if (onPeerConnected) onPeerConnected(true);
+          callbacksRef.current.onRemoteStream?.(event.streams[0]);
+          callbacksRef.current.onPeerConnected?.(true);
         }
       };
 
@@ -77,13 +102,13 @@ export function useRoomSocket({
 
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === "connected") {
-          if (onPeerConnected) onPeerConnected(true);
+          callbacksRef.current.onPeerConnected?.(true);
         } else if (
           pc.connectionState === "disconnected" ||
           pc.connectionState === "failed" ||
           pc.connectionState === "closed"
         ) {
-          if (onPeerConnected) onPeerConnected(false);
+          callbacksRef.current.onPeerConnected?.(false);
         }
       };
     }
@@ -190,67 +215,61 @@ export function useRoomSocket({
 
     // Workspace: Question pushed
     socket.on("workspace:question-pushed", (data) => {
-      if (onQuestionPushed) onQuestionPushed(data);
+      callbacksRef.current.onQuestionPushed?.(data);
     });
 
     // Workspace: Question switched
     socket.on("workspace:active-question-switched", (data) => {
-      if (onActiveQuestionSwitched) onActiveQuestionSwitched(data);
+      callbacksRef.current.onActiveQuestionSwitched?.(data);
     });
 
     // Workspace: Live answer update
     socket.on("workspace:answer-updated", (data) => {
-      if (onAnswerUpdated) onAnswerUpdated(data);
+      callbacksRef.current.onAnswerUpdated?.(data);
     });
 
     // Workspace: Code update
     socket.on("workspace:code-updated", (data) => {
-      if (onCodeUpdated) onCodeUpdated(data);
+      callbacksRef.current.onCodeUpdated?.(data);
     });
 
     // Workspace: Code output
     socket.on("workspace:code-output", (data) => {
-      if (onCodeOutput) onCodeOutput(data);
+      callbacksRef.current.onCodeOutput?.(data);
     });
 
     // Workspace: Session concluded by trainer
     socket.on("workspace:session-ended", ({ report }) => {
-      if (onSessionEnded) onSessionEnded(report);
-      if (onCallEnded) {
-        onCallEnded({
-          leftByName: report?.evaluation?.evaluatedBy || "Technical Trainer",
-          leftByRole: "trainer",
-          reason: "concluded",
-          isLocal: false,
-        });
-      }
+      callbacksRef.current.onSessionEnded?.(report);
+      callbacksRef.current.onCallEnded?.({
+        leftByName: report?.evaluation?.evaluatedBy || "Technical Trainer",
+        leftByRole: "trainer",
+        reason: "concluded",
+        isLocal: false,
+      });
     });
 
     // Workspace: Participant left the room
     socket.on("workspace:peer-left", ({ leftByName, leftByRole, reason }) => {
-      if (onCallEnded) {
-        onCallEnded({
-          leftByName,
-          leftByRole,
-          reason,
-          isLocal: false,
-        });
-      }
+      callbacksRef.current.onCallEnded?.({
+        leftByName,
+        leftByRole,
+        reason,
+        isLocal: false,
+      });
     });
 
     // Peer disconnected
     socket.on("user:left", (data) => {
       setIsPeerInRoom(false);
-      if (onPeerConnected) onPeerConnected(false);
-      if (onCallEnded) {
-        onCallEnded({
-          leftByName:
-            data?.userName || (participantRole === "trainer" ? "Candidate Student" : "Faculty Trainer"),
-          leftByRole: data?.role || "participant",
-          reason: "left",
-          isLocal: false,
-        });
-      }
+      callbacksRef.current.onPeerConnected?.(false);
+      callbacksRef.current.onCallEnded?.({
+        leftByName:
+          data?.userName || (participantRole === "trainer" ? "Candidate Student" : "Faculty Trainer"),
+        leftByRole: data?.role || "participant",
+        reason: "left",
+        isLocal: false,
+      });
     });
 
     return () => {
@@ -264,7 +283,7 @@ export function useRoomSocket({
         }
       }
     };
-  }, [roomId, participantRole, userName]);
+  }, [roomId, participantRole, userName, pcRef, streamRef, iceConfigRef]);
 
   // Emitters
   const pushQuestion = useCallback(

@@ -47,6 +47,15 @@ const coinReservationSchema = new mongoose.Schema(
       type: Date,
       default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),
     },
+    leaseExpiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 5 * 60 * 1000),
+      index: true,
+    },
+    fencingToken: {
+      type: Number,
+      default: 1,
+    },
   },
   { timestamps: true }
 );
@@ -58,6 +67,7 @@ coinReservationSchema.index(
     partialFilterExpression: { idempotencyKey: { $type: "string", $gt: "" } },
   }
 );
+coinReservationSchema.index({ status: 1, leaseExpiresAt: 1 });
 coinReservationSchema.index({ status: 1, createdAt: 1 });
 
 const CoinReservation = mongoose.model("ResumeCoinReservation", coinReservationSchema);

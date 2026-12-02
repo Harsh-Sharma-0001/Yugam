@@ -1,4 +1,8 @@
-import redis from "../../shared/redis/redis.js";
+import redis, {
+    USER_SESSIONS_KEY_PREFIX,
+    isUserAccountSuspended,
+} from "../../shared/redis/redis.js";
+import { sendSanitizedError } from "../../shared/middleware/errorHandler.js";
 
 export const getCurrentUser = async (req, res) => {
     try {
@@ -22,7 +26,7 @@ export const getCurrentUser = async (req, res) => {
                 if (response.ok) {
                     const data = await response.json();
                     if (data?.success && data?.user) {
-                        if (data.user.status === "suspended" || data.user.isSuspended === true) {
+                        if (isUserAccountSuspended(data.user)) {
                             if (sessionId) {
                                 await redis.del(`session:${sessionId}`).catch(() => {});
                             }
@@ -39,7 +43,7 @@ export const getCurrentUser = async (req, res) => {
                             role: data.user.role || currentUser?.role || "student",
                             institutionId: data.user.institutionId || currentUser?.institutionId || "DEFAULT_COLLEGE",
                             status: data.user.status || currentUser?.status || "active",
-                            isSuspended: data.user.status === "suspended" || Boolean(data.user.isSuspended),
+                            isSuspended: isUserAccountSuspended(data.user),
                             permissions: data.user.permissions || currentUser?.permissions || [],
                             profile: data.user.profile || currentUser?.profile || {},
                         };
@@ -54,11 +58,9 @@ export const getCurrentUser = async (req, res) => {
                                 ttl > 0 ? ttl : 60 * 60 * 24 * 7
                             );
 
-                            // Track sessionId in both per-user Redis sets
-                            await redis.sadd(`user_sessions:${userId}`, sessionId);
-                            await redis.expire(`user_sessions:${userId}`, 60 * 60 * 24 * 7);
-                            await redis.sadd(`userSessions:${userId}`, sessionId);
-                            await redis.expire(`userSessions:${userId}`, 60 * 60 * 24 * 7);
+                            // Track sessionId in canonical user_sessions set
+                            await redis.sadd(`${USER_SESSIONS_KEY_PREFIX}${userId}`, sessionId);
+                            await redis.expire(`${USER_SESSIONS_KEY_PREFIX}${userId}`, 60 * 60 * 24 * 7);
                         }
                     }
                 }
@@ -71,6 +73,6 @@ export const getCurrentUser = async (req, res) => {
         return res.status(200).json({ success: true, user: currentUser });
     } catch (error) {
         console.error("getCurrentUser error:", error);
-        return res.status(500).json({ success: false, message: error.message });
+        return sendSanitizedError(res, error, "Failed to retrieve user profile.");
     }
 };

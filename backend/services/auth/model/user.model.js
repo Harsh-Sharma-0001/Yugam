@@ -1,4 +1,7 @@
 import mongoose from "mongoose";
+import { isUserAccountSuspended } from "../../../shared/utils/sessionConstants.js";
+
+export { isUserAccountSuspended };
 
 const academicRecordSchema = new mongoose.Schema(
   {
@@ -124,6 +127,38 @@ const userSchema = new mongoose.Schema(
 // Indexes
 userSchema.index({ institutionId: 1, "profile.rollNumber": 1 });
 userSchema.index({ institutionId: 1, role: 1 });
+
+// Keep `status` and `isSuspended` strictly synchronized on document saves & query updates (Concern 5)
+userSchema.pre("save", function () {
+  if (this.isModified("status")) {
+    this.isSuspended = this.status === "suspended";
+  } else if (this.isModified("isSuspended")) {
+    if (this.isSuspended === true) {
+      this.status = "suspended";
+    } else if (this.status === "suspended") {
+      this.status = "active";
+    }
+  } else if (this.status === "suspended" && this.isSuspended !== true) {
+    this.isSuspended = true;
+  } else if (this.isSuspended === true && this.status !== "suspended") {
+    this.status = "suspended";
+  }
+});
+
+function syncSuspensionInUpdateQuery() {
+  const update = this.getUpdate();
+  if (!update || typeof update !== "object") return;
+  const setTarget = update.$set || update;
+  if (setTarget.status !== undefined) {
+    setTarget.isSuspended = setTarget.status === "suspended";
+  } else if (setTarget.isSuspended !== undefined) {
+    setTarget.status = setTarget.isSuspended ? "suspended" : "active";
+  }
+}
+
+userSchema.pre("findOneAndUpdate", syncSuspensionInUpdateQuery);
+userSchema.pre("updateOne", syncSuspensionInUpdateQuery);
+userSchema.pre("updateMany", syncSuspensionInUpdateQuery);
 
 const User = mongoose.model("User", userSchema);
 

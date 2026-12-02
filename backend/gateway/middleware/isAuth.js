@@ -1,4 +1,8 @@
-import redis from "../../shared/redis/redis.js";
+import redis, {
+  USER_SUSPENDED_KEY_PREFIX,
+  isUserAccountSuspended,
+} from "../../shared/redis/redis.js";
+import { sendSanitizedError } from "../../shared/middleware/errorHandler.js";
 
 const PUBLIC_AUTH_PATHS = new Set(["/login", "/signup", "/health"]);
 
@@ -10,12 +14,12 @@ const isRedisAvailable = (client) =>
  */
 export async function checkUserSuspended(user, redisClient = redis) {
   if (!user) return false;
-  if (user.isSuspended === true || user.status === "suspended") {
+  if (isUserAccountSuspended(user)) {
     return true;
   }
   const userId = user.userId || user._id;
   if (userId && isRedisAvailable(redisClient)) {
-    const flag = await redisClient.get(`user:suspended:${userId}`);
+    const flag = await redisClient.get(`${USER_SUSPENDED_KEY_PREFIX}${userId}`);
     if (flag) return true;
   }
   return false;
@@ -47,7 +51,8 @@ export const isAuth = async (req, res, next) => {
 
     next();
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    console.error("isAuth middleware error:", error);
+    return sendSanitizedError(res, error, "Authentication check failed.");
   }
 };
 

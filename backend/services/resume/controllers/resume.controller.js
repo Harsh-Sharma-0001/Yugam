@@ -16,9 +16,11 @@ import {
   resolveTargetRoleKey,
 } from "../utils/skillMatcher.js";
 import { validatePdfBuffer } from "../utils/pdfValidator.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 export { validatePdfBuffer };
 
 export const RESUME_CACHE_TTL_SECONDS = 3600;
+export const RESERVATION_LEASE_MS = 5 * 60 * 1000;
 
 /**
  * Extracts only the lightweight structured fields needed for scoring/roadmaps,
@@ -144,6 +146,7 @@ export function createUploadResumeHandler({
 
       // 4. Persist CoinReservation BEFORE coin deduction & expensive AI processing (Issue 12)
       reservationId = crypto.randomUUID();
+      const initialLease = new Date(Date.now() + RESERVATION_LEASE_MS);
       try {
         reservationRecord = await CoinReservationModel.create({
           userId: String(userId),
@@ -153,6 +156,8 @@ export function createUploadResumeHandler({
           reservationId,
           amount: 10,
           status: "reserved",
+          leaseExpiresAt: initialLease,
+          fencingToken: 1,
         });
       } catch (createErr) {
         if (createErr.code === 11000 && idempotencyKey) {
@@ -204,15 +209,33 @@ export function createUploadResumeHandler({
         throw coinErr;
       }
 
-      // 5. Extract text from PDF
-      const resumeText = await extractTextFn(file.path);
+      const fencingToken = Number(reservationRecord?.fencingToken ?? 1);
+      const refreshLease = () =>
+        CoinReservationModel.updateOne(
+          { reservationId, status: "reserved", fencingToken },
+          { $set: { leaseExpiresAt: new Date(Date.now() + RESERVATION_LEASE_MS) } }
+        ).catch(() => {});
 
-      if (!resumeText || !resumeText.trim()) {
-        throw new Error("Could not extract text from the uploaded PDF");
+      const leaseTimer = setInterval(refreshLease, Math.floor(RESERVATION_LEASE_MS / 2));
+      leaseTimer.unref?.();
+
+      let resumeText;
+      let resumeData;
+      try {
+        // 5. Extract text from PDF
+        resumeText = await extractTextFn(file.path);
+
+        if (!resumeText || !resumeText.trim()) {
+          throw new Error("Could not extract text from the uploaded PDF");
+        }
+
+        await refreshLease();
+
+        // 6. Extract structured resume information using AI
+        resumeData = await resumeAgentFn(resumeText);
+      } finally {
+        clearInterval(leaseTimer);
       }
-
-      // 6. Extract structured resume information using AI
-      const resumeData = await resumeAgentFn(resumeText);
 
       if (
         !resumeData ||
@@ -263,18 +286,79 @@ export function createUploadResumeHandler({
         interviewCoin: coinRes?.interviewCoin,
       };
 
-      // Mark CoinReservation "completed" BEFORE best-effort Redis caching (Issues 12 & 13)
+      // Mark CoinReservation "completed" using atomic fencing check BEFORE best-effort Redis caching (Issues 12, 13 & Concern 2)
       if (reservationRecord) {
-        await CoinReservationModel.updateOne(
-          { reservationId },
-          {
-            $set: {
-              status: "completed",
-              resourceId: String(resume?._id || ""),
-              responseSnapshot,
+        if (typeof CoinReservationModel.findOneAndUpdate === "function") {
+          const completedDoc = await CoinReservationModel.findOneAndUpdate(
+            { reservationId, status: "reserved", fencingToken },
+            {
+              $set: {
+                status: "completed",
+                resourceId: String(resume?._id || ""),
+                responseSnapshot,
+              },
+              $inc: { fencingToken: 1 },
             },
+            { returnDocument: "after" }
+          );
+
+          if (!completedDoc) {
+            const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
+            console.error("[ReconciliationAlert] Resume late completion blocked by fencing token:", {
+              reservationId,
+              userId: String(userId),
+              expectedFencingToken: fencingToken,
+              currentStatus: latestResv?.status,
+              currentFencingToken: latestResv?.fencingToken,
+            });
+            // Reconciler already refunded original deduction — prevent double refund in catch
+            deductedCoins = false;
+            try {
+              coinRes = await deductCoinsFn({
+                userId,
+                action: "RESUME_SCORE",
+                reservationId: `${reservationId}:reclaim-${latestResv?.fencingToken ?? fencingToken + 1}`,
+                sessionId,
+              });
+              responseSnapshot.interviewCoin = coinRes?.interviewCoin;
+              await CoinReservationModel.updateOne(
+                { reservationId },
+                {
+                  $set: {
+                    status: "completed",
+                    resourceId: String(resume?._id || ""),
+                    responseSnapshot,
+                    fencingToken: Number(latestResv?.fencingToken ?? fencingToken) + 1,
+                  },
+                }
+              ).catch(() => {});
+            } catch (reclaimErr) {
+              if (reclaimErr?.status === 402) {
+                return res.status(402).json({
+                  success: false,
+                  message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
+                  interviewCoin: reclaimErr.data?.interviewCoin,
+                  required: reclaimErr.data?.required || 10,
+                });
+              }
+              return res.status(409).json({
+                success: false,
+                message: "Reservation lease expired and was already refunded. Please retry.",
+              });
+            }
           }
-        );
+        } else {
+          await CoinReservationModel.updateOne(
+            { reservationId, status: "reserved" },
+            {
+              $set: {
+                status: "completed",
+                resourceId: String(resume?._id || ""),
+                responseSnapshot,
+              },
+            }
+          );
+        }
       }
 
       // 10. Update Redis cache with bounded TTL & slim payload (Issue 15)
@@ -318,12 +402,7 @@ export function createUploadResumeHandler({
         ).catch(() => {});
       }
 
-      return res.status(500).json({
-        success: false,
-        message:
-          process.env.NODE_ENV === "production"
-            ? "Resume processing failed"
-            : error.message || "Resume processing failed",
+      return sendSanitizedError(res, error, "Resume processing failed", 500, {
         interviewCoin: refundedBalance,
       });
     } finally {
@@ -525,12 +604,26 @@ export function createReconcileStaleResumeReservations({
   refundCoinsFn = refundCoins,
 } = {}) {
   return async () => {
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
-    const stale = await CoinReservationModel.find({
-      feature: "RESUME_SCORE",
-      status: "reserved",
-      createdAt: { $lt: fiveMinutesAgo },
-    })
+    const now = new Date();
+    const fiveMinutesAgo = new Date(now.getTime() - RESERVATION_LEASE_MS);
+    const hasAtomicFindAndUpdate = typeof CoinReservationModel.findOneAndUpdate === "function";
+
+    const query = hasAtomicFindAndUpdate
+      ? {
+          feature: "RESUME_SCORE",
+          status: "reserved",
+          $or: [
+            { leaseExpiresAt: { $lte: now } },
+            { leaseExpiresAt: { $exists: false }, createdAt: { $lt: fiveMinutesAgo } },
+          ],
+        }
+      : {
+          feature: "RESUME_SCORE",
+          status: "reserved",
+          createdAt: { $lt: fiveMinutesAgo },
+        };
+
+    const stale = await CoinReservationModel.find(query)
       .sort({ createdAt: 1 })
       .limit(50);
 
@@ -543,28 +636,71 @@ export function createReconcileStaleResumeReservations({
 
     for (const resv of stale) {
       try {
+        if (resv.leaseExpiresAt && new Date(resv.leaseExpiresAt) > now) {
+          continue;
+        }
+
+        const expectedToken = Number(resv.fencingToken ?? 1);
         const recentResume = await ResumeModel.findOne({
           userId: resv.userId,
           updatedAt: { $gte: resv.createdAt },
         });
 
         if (recentResume) {
-          await CoinReservationModel.updateOne(
-            { _id: resv._id, status: "reserved" },
-            { $set: { status: "completed", resourceId: String(recentResume._id) } }
-          );
-          completed++;
+          if (hasAtomicFindAndUpdate) {
+            const done = await CoinReservationModel.findOneAndUpdate(
+              { _id: resv._id, status: "reserved", fencingToken: expectedToken },
+              {
+                $set: { status: "completed", resourceId: String(recentResume._id) },
+                $inc: { fencingToken: 1 },
+              },
+              { returnDocument: "after" }
+            );
+            if (done) completed++;
+          } else {
+            await CoinReservationModel.updateOne(
+              { _id: resv._id, status: "reserved" },
+              { $set: { status: "completed", resourceId: String(recentResume._id) } }
+            );
+            completed++;
+          }
         } else {
-          const refundRes = await refundCoinsFn({
-            userId: resv.userId,
-            action: "RESUME_SCORE",
-            reservationId: resv.reservationId,
-          });
-          await CoinReservationModel.updateOne(
-            { _id: resv._id, status: "reserved" },
-            { $set: { status: refundRes ? "refunded" : "failed" } }
-          );
-          if (refundRes) refunded++;
+          if (hasAtomicFindAndUpdate) {
+            const claimedForRefund = await CoinReservationModel.findOneAndUpdate(
+              { _id: resv._id, status: "reserved", fencingToken: expectedToken },
+              {
+                $set: { status: "refunded" },
+                $inc: { fencingToken: 1 },
+              },
+              { returnDocument: "after" }
+            );
+            if (!claimedForRefund) continue;
+
+            const refundRes = await refundCoinsFn({
+              userId: resv.userId,
+              action: "RESUME_SCORE",
+              reservationId: resv.reservationId,
+            });
+            if (refundRes) {
+              refunded++;
+            } else {
+              await CoinReservationModel.updateOne(
+                { _id: resv._id },
+                { $set: { status: "failed" } }
+              );
+            }
+          } else {
+            const refundRes = await refundCoinsFn({
+              userId: resv.userId,
+              action: "RESUME_SCORE",
+              reservationId: resv.reservationId,
+            });
+            await CoinReservationModel.updateOne(
+              { _id: resv._id, status: "reserved" },
+              { $set: { status: refundRes ? "refunded" : "failed" } }
+            );
+            if (refundRes) refunded++;
+          }
         }
       } catch (err) {
         console.warn(`Resume reservation reconciliation warning (${resv.reservationId}):`, err.message);

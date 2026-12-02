@@ -4,6 +4,7 @@ import LiveInterview from "../models/liveInterview.model.js";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
 import { generateCsvString, sanitizeFormula } from "../utils/exportSanitizer.js";
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 /**
  * Helper to fetch students from auth service and aggregate with MongoDB interview metrics.
@@ -374,7 +375,7 @@ export const getStudentsDirectory = async (req, res) => {
     });
   } catch (error) {
     console.error("getStudentsDirectory error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to load students directory.");
   }
 };
 
@@ -513,6 +514,6 @@ export const exportStudentsDirectory = async (req, res) => {
     return res.status(200).send(csvContent);
   } catch (error) {
     console.error("exportStudentsDirectory error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to export students directory.");
   }
 };

@@ -1,4 +1,5 @@
 import proxy from "express-http-proxy";
+import { isUserAccountSuspended } from "../../shared/utils/sessionConstants.js";
 
 export const proxyWithHeaders = (serviceUrl) => {
     return proxy(
@@ -17,7 +18,7 @@ export const proxyWithHeaders = (serviceUrl) => {
                     proxyReqOpts.headers["x-user-id"] = String(srcReq.user._id || srcReq.user.userId);
                     proxyReqOpts.headers["x-user-role"] = srcReq.user.role || "student";
                     proxyReqOpts.headers["x-institution-id"] = srcReq.user.institutionId || "DEFAULT_COLLEGE";
-                    if (srcReq.user.isSuspended === true || srcReq.user.status === "suspended") {
+                    if (isUserAccountSuspended(srcReq.user)) {
                         proxyReqOpts.headers["x-user-suspended"] = "true";
                     }
                     if (srcReq.user.name) {

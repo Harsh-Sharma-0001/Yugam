@@ -1,5 +1,6 @@
 import Task from "../models/task.model.js";
 import TaskSubmission from "../models/taskSubmission.model.js";
+import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 
 /**
  * POST /api/interview/tasks
@@ -42,7 +43,7 @@ export const createTask = async (req, res) => {
     });
   } catch (error) {
     console.error("createTask error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to create task.");
   }
 };
 
@@ -133,7 +134,7 @@ export const getTasks = async (req, res) => {
     });
   } catch (error) {
     console.error("getTasks error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve tasks.");
   }
 };
 
@@ -196,7 +197,7 @@ export const submitTask = async (req, res) => {
     });
   } catch (error) {
     console.error("submitTask error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to submit task.");
   }
 };
 
@@ -225,7 +226,7 @@ export const getTaskSubmissions = async (req, res) => {
     });
   } catch (error) {
     console.error("getTaskSubmissions error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to retrieve task submissions.");
   }
 };
 
@@ -265,6 +266,6 @@ export const reviewSubmission = async (req, res) => {
     });
   } catch (error) {
     console.error("reviewSubmission error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return sendSanitizedError(res, error, "Failed to review submission.");
   }
 };

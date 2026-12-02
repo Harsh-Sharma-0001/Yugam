@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   FiAlertCircle,
@@ -19,9 +19,19 @@ import {
 } from 'react-icons/fi';
 import { useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
-import api from '../utils/axios';
 import { setResume } from '../redux/resumeSlice';
+import { uploadResumeApi } from '../apis/resume.api';
+import {
+  generateRoadmapApi,
+  getAllRoadmapsApi,
+  getRoadmapByIdApi,
+} from '../apis/roadmap.api';
 import RoadmapResult from '../components/roadmap/RoadmapResult';
+
+const createIdempotencyKey = () =>
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const PACKAGE_OPTIONS = ['10 LPA', '15 LPA', '20 LPA', '30 LPA', '40 LPA'];
 
@@ -148,12 +158,14 @@ function Roadmap({ setUser }) {
   const [modalError, setModalError] = useState('');
 
   const { resume } = useSelector((state) => state.resume);
+  const modalUploadKeyRef = useRef({ signature: '', key: '' });
+  const roadmapKeyRef = useRef({ signature: '', key: '' });
 
   const getAllRoadmaps = async () => {
     setHistoryLoading(true);
     try {
-      const response = await api.get('/api/roadmap/all');
-      setHistory(response.data.data || []);
+      const data = await getAllRoadmapsApi();
+      setHistory(data.data || []);
       setHistoryLoading(false);
     } catch (err) {
       console.error('Failed to load roadmaps:', err);
@@ -165,9 +177,9 @@ function Roadmap({ setUser }) {
     let mounted = true;
     const loadHistory = async () => {
       try {
-        const response = await api.get('/api/roadmap/all');
+        const data = await getAllRoadmapsApi();
         if (mounted) {
-          setHistory(response.data.data || []);
+          setHistory(data.data || []);
         }
       } catch (err) {
         console.error('Failed to load roadmaps:', err);
@@ -185,8 +197,8 @@ function Roadmap({ setUser }) {
 
   const getRoadmapById = async (id) => {
     try {
-      const response = await api.get(`/api/roadmap/${id}`);
-      setRoadmap(response.data.data);
+      const data = await getRoadmapByIdApi(id);
+      setRoadmap(data.data);
     } catch (err) {
       console.error('Failed to load roadmap by id:', err);
     }
@@ -214,6 +226,14 @@ function Roadmap({ setUser }) {
       return;
     }
 
+    const uploadSig = `${modalFile.name}:${modalFile.size}:${modalFile.lastModified}:${role.trim()}`;
+    if (modalUploadKeyRef.current.signature !== uploadSig || !modalUploadKeyRef.current.key) {
+      modalUploadKeyRef.current = {
+        signature: uploadSig,
+        key: createIdempotencyKey(),
+      };
+    }
+
     try {
       setModalUploading(true);
       setModalError('');
@@ -224,19 +244,22 @@ function Roadmap({ setUser }) {
         formData.append('targetRole', role.trim());
       }
 
-      const response = await api.post('/api/resume/upload', formData);
-      if (response?.data?.data) {
-        const uploadedResume = response.data.data;
-        if (typeof response?.data?.interviewCoin === 'number') {
+      const resData = await uploadResumeApi(formData, {
+        idempotencyKey: modalUploadKeyRef.current.key,
+      });
+      if (resData?.data) {
+        const uploadedResume = resData.data;
+        if (typeof resData?.interviewCoin === 'number') {
           setUser((prev) => ({
             ...prev,
-            interviewCoin: response.data.interviewCoin,
+            interviewCoin: resData.interviewCoin,
           }));
         }
         dispatch(setResume(uploadedResume));
         setUseResume(true);
         setShowResumeModal(false);
         setModalFile(null);
+        modalUploadKeyRef.current = { signature: '', key: '' };
 
         const detectedTitle =
           uploadedResume?.suggestedRole ||
@@ -266,6 +289,15 @@ function Roadmap({ setUser }) {
 
   const handleGenerate = async () => {
     if (!role.trim() || loading) return;
+
+    const genSig = `${role.trim()}:${targetPackage}:${Boolean(useResume)}:${resume?._id || ''}`;
+    if (roadmapKeyRef.current.signature !== genSig || !roadmapKeyRef.current.key) {
+      roadmapKeyRef.current = {
+        signature: genSig,
+        key: createIdempotencyKey(),
+      };
+    }
+
     setLoading(true);
     setError('');
     try {
@@ -276,14 +308,17 @@ function Roadmap({ setUser }) {
         resume: useResume ? resume : null,
       };
 
-      const response = await api.post('/api/roadmap/generate', payload);
-      if (typeof response.data?.interviewCoin === 'number') {
+      const resData = await generateRoadmapApi(payload, {
+        idempotencyKey: roadmapKeyRef.current.key,
+      });
+      if (typeof resData?.interviewCoin === 'number') {
         setUser((prev) => ({
           ...prev,
-          interviewCoin: response.data.interviewCoin,
+          interviewCoin: resData.interviewCoin,
         }));
       }
-      setRoadmap(response.data.data);
+      roadmapKeyRef.current = { signature: '', key: '' };
+      setRoadmap(resData.data);
       getAllRoadmaps();
       setLoading(false);
     } catch (err) {

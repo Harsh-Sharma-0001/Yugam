@@ -335,28 +335,21 @@ export function createVerifyPaymentHandler({
 
             const validation = validateCapturedPayment(rzpPayment, paymentOrder);
             if (!validation.valid) {
+                const updateDoc = {
+                    $set: { status: "created" },
+                    $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
+                };
                 if (validation.terminalFailure) {
-                    await BillingModel.findOneAndUpdate(
-                        { _id: paymentOrder._id, userId, status: "processing" },
-                        {
-                            $set: {
-                                status: "failed",
-                                failedAt: new Date(),
-                                failureReason: validation.reason,
-                            },
-                            $unset: { processingStartedAt: 1 },
-                        }
-                    );
-                } else {
-                    // Do NOT fail order on authorized/pending state or transient mismatch; revert lock to created
-                    await BillingModel.findOneAndUpdate(
-                        { _id: paymentOrder._id, userId, status: "processing" },
-                        {
-                            $set: { status: "created" },
-                            $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
-                        }
-                    );
+                    updateDoc.$set.lastPaymentError = validation.reason;
+                    if (razorpay_payment_id) {
+                        updateDoc.$addToSet = { failedPaymentIds: String(razorpay_payment_id) };
+                    }
                 }
+                // Never permanently lock out a retryable Razorpay order on a single failed payment attempt (Concern 3)
+                await BillingModel.findOneAndUpdate(
+                    { _id: paymentOrder._id, userId, status: "processing" },
+                    updateDoc
+                );
                 return res.status(400).json({
                     success: false,
                     message: validation.reason,
@@ -598,22 +591,33 @@ export function createRazorpayWebhookHandler({
             }
 
             if (event === "payment.failed") {
+                // Record the failed attempt without permanently failing the order so user retries can still succeed (Concern 3)
+                const failedPaymentId = paymentEntity?.id ? String(paymentEntity.id) : null;
+                const failReason =
+                    paymentEntity?.error_description ||
+                    paymentEntity?.error_reason ||
+                    "Payment failed via Razorpay webhook.";
+
                 if (existingOrder.status === "created" || existingOrder.status === "processing") {
-                    const failReason =
-                        paymentEntity?.error_description ||
-                        paymentEntity?.error_reason ||
-                        "Payment failed via Razorpay webhook.";
+                    const addToSetFields = { webhookEventsProcessed: String(eventId) };
+                    if (failedPaymentId) {
+                        addToSetFields.failedPaymentIds = failedPaymentId;
+                    }
                     await BillingModel.findOneAndUpdate(
                         { _id: existingOrder._id, status: { $in: ["created", "processing"] } },
                         {
                             $set: {
-                                status: "failed",
-                                failedAt: new Date(),
-                                failureReason: failReason,
+                                status: "created",
+                                lastPaymentError: failReason,
                             },
-                            $unset: { processingStartedAt: 1 },
-                            $addToSet: { webhookEventsProcessed: String(eventId) },
+                            $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
+                            $addToSet: addToSetFields,
                         }
+                    );
+                } else {
+                    await BillingModel.updateOne(
+                        { _id: existingOrder._id },
+                        { $addToSet: { webhookEventsProcessed: String(eventId) } }
                     );
                 }
                 return res.status(200).json({ success: true });
@@ -707,23 +711,20 @@ export function createReconcilePendingOrders({
                         credited++;
                     }
                 } else if (items.length > 0) {
-                    const hasActive = items.some((p) => ["created", "authorized", "captured"].includes(p.status));
                     const failedPayment = items.find((p) => p.status === "failed");
-                    const orderAgeMs = now - new Date(order.createdAt).getTime();
-
-                    if (!hasActive && failedPayment && orderAgeMs > 15 * 60 * 1000) {
-                        await BillingModel.findOneAndUpdate(
+                    if (failedPayment) {
+                        const addToSetFields = failedPayment.id
+                            ? { failedPaymentIds: String(failedPayment.id) }
+                            : undefined;
+                        await BillingModel.updateOne(
                             { _id: order._id, status: { $in: ["created", "processing"] } },
                             {
                                 $set: {
-                                    status: "failed",
-                                    failedAt: new Date(),
-                                    failureReason: failedPayment.error_description || "Reconciled terminal failure.",
+                                    lastPaymentError: failedPayment.error_description || failedPayment.error_reason || "Payment attempt failed.",
                                 },
-                                $unset: { processingStartedAt: 1 },
+                                ...(addToSetFields ? { $addToSet: addToSetFields } : {}),
                             }
                         );
-                        failed++;
                     }
                 }
             } catch (err) {
@@ -736,3 +737,104 @@ export function createReconcilePendingOrders({
 }
 
 export const reconcilePendingOrders = createReconcilePendingOrders();
+
+/**
+ * Slow hourly reconciliation worker for unresolved orders >= 24h old (Concern 4):
+ * - Reconciles orders 24h..7d old against Razorpay and credits any late capture.
+ * - Marks orders > 7 days old with no captured payments as "expired" for admin review.
+ */
+export function createReconcileOlderPendingOrders({
+    razorpayClient = razorpay,
+    BillingModel = Billing,
+    fetchFn = globalThis.fetch,
+} = {}) {
+    return async () => {
+        const now = Date.now();
+        const twentyFourHoursAgo = new Date(now - 24 * 60 * 60 * 1000);
+        const sevenDaysAgo = new Date(now - 7 * 24 * 60 * 60 * 1000);
+
+        const olderOrders = await BillingModel.find({
+            status: { $in: ["created", "processing"] },
+            createdAt: { $lte: twentyFourHoursAgo },
+        })
+            .sort({ lastReconciledAt: 1, createdAt: 1 })
+            .limit(50);
+
+        if (!olderOrders || olderOrders.length === 0) {
+            return { checked: 0, credited: 0, expired: 0 };
+        }
+
+        let credited = 0;
+        let expired = 0;
+
+        for (const order of olderOrders) {
+            try {
+                await BillingModel.updateOne(
+                    { _id: order._id },
+                    {
+                        $inc: { reconciliationAttempts: 1 },
+                        $set: { lastReconciledAt: new Date() },
+                    }
+                );
+
+                const orderPayments = await withTimeout(
+                    () => razorpayClient.orders.fetchPayments(order.razorpayOrderId),
+                    RAZORPAY_TIMEOUT_MS,
+                    "Razorpay slow reconciliation fetchPayments"
+                );
+
+                const items = Array.isArray(orderPayments?.items) ? orderPayments.items : [];
+                const capturedPayment = items.find((p) => validateCapturedPayment(p, order).valid);
+
+                if (capturedPayment) {
+                    const lockResult = await lockAndCreditOrder({
+                        BillingModel,
+                        order,
+                        paymentId: capturedPayment.id,
+                        fetchFn,
+                    });
+
+                    if (lockResult.locked) {
+                        await creditCoinsIdempotently({
+                            userId: lockResult.lockedOrder.userId,
+                            amount: lockResult.lockedOrder.interviewCoins,
+                            idempotencyKey: order.razorpayOrderId,
+                            fetchFn,
+                        });
+
+                        await BillingModel.findOneAndUpdate(
+                            { _id: lockResult.lockedOrder._id },
+                            {
+                                $set: {
+                                    status: "paid",
+                                    paidAt: new Date(),
+                                    razorpayPaymentId: capturedPayment.id,
+                                },
+                            }
+                        );
+                        credited++;
+                    }
+                } else if (new Date(order.createdAt).getTime() <= sevenDaysAgo.getTime()) {
+                    await BillingModel.findOneAndUpdate(
+                        { _id: order._id, status: { $in: ["created", "processing"] } },
+                        {
+                            $set: {
+                                status: "expired",
+                                failedAt: new Date(),
+                                failureReason: "Order expired after 7 days without a captured payment.",
+                            },
+                            $unset: { processingStartedAt: 1, razorpayPaymentId: 1, razorpaySignature: 1 },
+                        }
+                    );
+                    expired++;
+                }
+            } catch (err) {
+                console.warn(`Billing slow reconciliation warning for order ${order.razorpayOrderId}:`, err.message);
+            }
+        }
+
+        return { checked: olderOrders.length, credited, expired };
+    };
+}
+
+export const reconcileOlderPendingOrders = createReconcileOlderPendingOrders();

@@ -24,12 +24,17 @@ export const getResumeRoles = async () => {
   }
 };
 
-export const uploadResumeApi = async (formData) => {
+export const uploadResumeApi = async (formData, { idempotencyKey } = {}) => {
   try {
-    const response = await api.post("/api/resume/upload", formData);
+    const config = idempotencyKey
+      ? { headers: { "Idempotency-Key": idempotencyKey } }
+      : undefined;
+    const response = await api.post("/api/resume/upload", formData, config);
     return response.data;
   } catch (error) {
     console.error("Upload Resume API Error:", error);
     throw error;
   }
 };
+
+export const scoreResume = uploadResumeApi;

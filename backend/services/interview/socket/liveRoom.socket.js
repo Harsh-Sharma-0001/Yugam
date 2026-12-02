@@ -1,6 +1,9 @@
 import { Server } from "socket.io";
 import mongoose from "mongoose";
-import redis from "../../../shared/redis/redis.js";
+import redis, {
+  USER_SUSPENDED_KEY_PREFIX,
+  isUserAccountSuspended,
+} from "../../../shared/redis/redis.js";
 import LiveInterview from "../models/liveInterview.model.js";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
 
@@ -59,7 +62,7 @@ export const verifyActiveSessionAndRoom = async (
 
   if (socket?.sessionId && isRedisAvailable(redisClient)) {
     const sessionStr = await redisClient.get(`session:${socket.sessionId}`);
-    const suspendedFlag = userId ? await redisClient.get(`user:suspended:${userId}`) : null;
+    const suspendedFlag = userId ? await redisClient.get(`${USER_SUSPENDED_KEY_PREFIX}${userId}`) : null;
 
     let parsedSession = null;
     if (sessionStr) {
@@ -73,11 +76,10 @@ export const verifyActiveSessionAndRoom = async (
     if (
       !parsedSession ||
       suspendedFlag ||
-      parsedSession.status === "suspended" ||
-      parsedSession.isSuspended === true
+      isUserAccountSuspended(parsedSession)
     ) {
       socket.emit?.("auth:revoked", {
-        reason: suspendedFlag || parsedSession?.isSuspended ? "ACCOUNT_SUSPENDED" : "SESSION_EXPIRED",
+        reason: suspendedFlag || isUserAccountSuspended(parsedSession) ? "ACCOUNT_SUSPENDED" : "SESSION_EXPIRED",
         message: "Session expired or account suspended.",
       });
       socket.disconnect?.(true);
@@ -279,10 +281,10 @@ export const initLiveRoomSocket = (httpServer, { redisSub } = {}) => {
       let isSuspendedFlag = false;
       if (isRedisAvailable(redis)) {
         try {
-          isSuspendedFlag = Boolean(await redis.get(`user:suspended:${userId}`));
+          isSuspendedFlag = Boolean(await redis.get(`${USER_SUSPENDED_KEY_PREFIX}${userId}`));
         } catch {}
       }
-      if (sessionData.status === "suspended" || sessionData.isSuspended === true || isSuspendedFlag) {
+      if (isUserAccountSuspended(sessionData) || isSuspendedFlag) {
         return next(new Error("Unauthorized: Account suspended."));
       }
 
