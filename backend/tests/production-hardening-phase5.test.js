@@ -865,4 +865,72 @@ describe("Production Hardening Phase 5 — AI Bounds, PDF Safety, Shared Client 
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("10. RC5: Durable reclaim marker persists across mid-deduction refund_pending -> refunded race & transient DB retry", async () => {
+    const record = {
+      _id: "resv-db-id-10",
+      reservationId: "resv-mid-transition",
+      feature: "roadmap",
+      userId: "u-rc5",
+      sessionId: "s-rc5",
+      status: "refund_pending",
+      fencingToken: 3,
+      reclaimCompleted: false,
+      reclaimReservationId: null,
+      reclaimedAt: null,
+      resourceId: null,
+    };
+
+    const recordedFilters = [];
+    let dbAttempts = 0;
+    const MockRaceModel = {
+      async findOne(filter) {
+        return filter.reservationId === record.reservationId ? { ...record } : null;
+      },
+      async findOneAndUpdate(filter, update) {
+        recordedFilters.push({ ...filter });
+        dbAttempts++;
+        // Simulate 1 transient DB write error before succeeding on retry
+        if (dbAttempts === 1) {
+          const err = new Error("Transient primary stepdown");
+          err.code = "InterruptedDueToReplStateChange";
+          throw err;
+        }
+        // Strictly enforce filter does not require old `status`
+        if (filter.status && filter.status !== record.status) return null;
+        if (String(filter._id) !== String(record._id)) return null;
+        if (update.$set) Object.assign(record, update.$set);
+        return { ...record };
+      },
+    };
+
+    const result = await resolveFencedLateCompletion({
+      CoinReservationModel: MockRaceModel,
+      reservationId: "resv-mid-transition",
+      userId: "u-rc5",
+      action: "ROADMAP_GENERATE",
+      sessionId: "s-rc5",
+      resourceId: "res-race-mid",
+      responseSnapshot: { ok: true, id: "res-race-mid" },
+      fencingToken: 1,
+      deductCoinsFn: async ({ reservationId: reclaimKey }) => {
+        // Race: background refund worker completes refund_pending -> refunded while deductCoinsFn runs
+        record.status = "refunded";
+        assert.equal(reclaimKey, "resv-mid-transition:reclaim-3");
+        return { interviewCoin: 80 };
+      },
+      requiredCoins: 20,
+    });
+
+    assert.equal(result.recovered, true);
+    assert.equal(result.mode, "reclaimed");
+    assert.equal(dbAttempts, 2, "Must retry once after transient DB persistence error");
+    assert.equal(recordedFilters[0].status, undefined, "Reclaim persistence filter must be status-agnostic");
+    assert.equal(recordedFilters[0]._id, "resv-db-id-10");
+    assert.equal(record.status, "refunded");
+    assert.equal(record.reclaimCompleted, true);
+    assert.equal(record.reclaimReservationId, "resv-mid-transition:reclaim-3");
+    assert.ok(record.reclaimedAt instanceof Date);
+    assert.equal(record.resourceId, "res-race-mid");
+  });
 });

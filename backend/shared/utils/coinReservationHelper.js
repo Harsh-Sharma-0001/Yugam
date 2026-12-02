@@ -1,3 +1,7 @@
+import { createLogger } from "../logger.js";
+
+const logger = createLogger("coin-reservation-helper");
+
 export const REFUND_LEASE_MS = 2 * 60 * 1000;
 export const BASE_REFUND_BACKOFF_MS = 60 * 1000;
 export const MAX_REFUND_BACKOFF_MS = 60 * 60 * 1000;
@@ -162,38 +166,58 @@ export async function resolveFencedLateCompletion({
   }
 
   const reclaimToken = Number(latestResv.fencingToken ?? Number(fencingToken) + 1);
+  const reclaimReservationId = `${reservationId}:reclaim-${reclaimToken}`;
   try {
     const coinRes = await deductCoinsFn({
       userId,
       action,
-      reservationId: `${reservationId}:reclaim-${reclaimToken}`,
+      reservationId: reclaimReservationId,
       sessionId,
     });
     const finalSnapshot = { ...responseSnapshot, interviewCoin: coinRes?.interviewCoin };
 
-    if (latestResv.status === "refunded") {
-      await CoinReservationModel.updateOne(
-        { reservationId, status: "refunded" },
-        {
-          $set: {
-            status: "completed",
-            resourceId: String(resourceId || ""),
-            responseSnapshot: finalSnapshot,
-            fencingToken: reclaimToken + 1,
-          },
+    // Persist durable reclaim marker using a status-agnostic filter so concurrent
+    // refund_pending -> refunded transitions mid-deduction cannot cause 0-match loss.
+    const reclaimFilter = latestResv._id != null ? { _id: latestResv._id } : { reservationId };
+    const reclaimPatch = {
+      reclaimCompleted: true,
+      reclaimReservationId,
+      reclaimedAt: new Date(),
+      responseSnapshot: finalSnapshot,
+      ...(resourceId ? { resourceId: String(resourceId) } : {}),
+    };
+
+    let persistedDoc = null;
+    let lastPersistErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (typeof CoinReservationModel.findOneAndUpdate === "function") {
+          persistedDoc = await CoinReservationModel.findOneAndUpdate(
+            reclaimFilter,
+            { $set: reclaimPatch },
+            { returnDocument: "after" }
+          );
+        } else {
+          await CoinReservationModel.updateOne(reclaimFilter, { $set: reclaimPatch });
+          persistedDoc = { ...latestResv, ...reclaimPatch };
         }
-      ).catch(() => {});
-    } else {
-      // Keep status === "refund_pending" intact so in-flight or retried Auth refund completes to "refunded".
-      await CoinReservationModel.updateOne(
-        { reservationId, status: "refund_pending" },
-        {
-          $set: {
-            resourceId: String(resourceId || ""),
-            responseSnapshot: finalSnapshot,
-          },
-        }
-      ).catch(() => {});
+        lastPersistErr = null;
+        break;
+      } catch (persistErr) {
+        lastPersistErr = persistErr;
+      }
+    }
+
+    if (lastPersistErr || !persistedDoc) {
+      logger.error("Failed to persist late-completion reclaim marker", {
+        action,
+        reservationId,
+        reclaimReservationId,
+        reservationRecordId: latestResv._id != null ? String(latestResv._id) : null,
+        currentStatus: latestResv.status,
+        message: lastPersistErr?.message || "Reservation document not matched",
+        code: lastPersistErr?.code,
+      });
     }
 
     return { recovered: true, mode: "reclaimed", coinRes };
