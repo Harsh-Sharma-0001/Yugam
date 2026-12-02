@@ -7,6 +7,10 @@ import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
 import { validateResourceUrl } from "../utils/urlValidator.js";
+import {
+    executeTwoPhaseRefund,
+    reconcileStaleReservations,
+} from "../../../shared/utils/coinReservationHelper.js";
 
 export const RESERVATION_LEASE_MS = 5 * 60 * 1000;
 export const ROADMAP_LLM_TIMEOUT_MS = 20_000;
@@ -410,21 +414,19 @@ export function createGenerateRoadmapHandler({
         } catch (error) {
             console.error("generateRoadmap error:", error);
 
-            // Automatic refund only if coins were deducted AND Roadmap DB persistence did not complete
+            // Durable two-phase refund only if coins were deducted AND Roadmap DB persistence did not complete
             let refundedBalance;
             if (deductedCoins && reservationId) {
-                const refundRes = await refundCoinsFn({
+                const refundOutcome = await executeTwoPhaseRefund({
+                    CoinReservationModel,
+                    reservationId,
                     userId,
                     action: "ROADMAP_GENERATE",
-                    reservationId,
                     sessionId,
+                    fencingToken: Number(reservationRecord?.fencingToken ?? 1),
+                    refundCoinsFn,
                 });
-                refundedBalance = refundRes?.interviewCoin;
-
-                await CoinReservationModel.updateOne(
-                    { reservationId },
-                    { $set: { status: refundRes ? "refunded" : "failed" } }
-                ).catch(() => {});
+                refundedBalance = refundOutcome.refundedBalance;
             } else if (reservationId) {
                 await CoinReservationModel.updateOne(
                     { reservationId },
@@ -552,112 +554,20 @@ export function createReconcileStaleRoadmapReservations({
     RoadmapModel = Roadmap,
     refundCoinsFn = refundCoins,
 } = {}) {
-    return async () => {
-        const now = new Date();
-        const fiveMinutesAgo = new Date(now.getTime() - RESERVATION_LEASE_MS);
-        const hasAtomicFindAndUpdate = typeof CoinReservationModel.findOneAndUpdate === "function";
-
-        const query = hasAtomicFindAndUpdate
-            ? {
-                  feature: "ROADMAP_GENERATE",
-                  status: "reserved",
-                  $or: [
-                      { leaseExpiresAt: { $lte: now } },
-                      { leaseExpiresAt: { $exists: false }, createdAt: { $lt: fiveMinutesAgo } },
-                  ],
-              }
-            : {
-                  feature: "ROADMAP_GENERATE",
-                  status: "reserved",
-                  createdAt: { $lt: fiveMinutesAgo },
-              };
-
-        const stale = await CoinReservationModel.find(query)
-            .sort({ createdAt: 1 })
-            .limit(50);
-
-        if (!stale || stale.length === 0) {
-            return { checked: 0, completed: 0, refunded: 0 };
-        }
-
-        let completed = 0;
-        let refunded = 0;
-
-        for (const resv of stale) {
-            try {
-                if (resv.leaseExpiresAt && new Date(resv.leaseExpiresAt) > now) {
-                    continue;
-                }
-
-                const expectedToken = Number(resv.fencingToken ?? 1);
-                const recentRoadmap = await RoadmapModel.findOne({
+    return async () =>
+        reconcileStaleReservations({
+            CoinReservationModel,
+            feature: "ROADMAP_GENERATE",
+            action: "ROADMAP_GENERATE",
+            leaseMs: RESERVATION_LEASE_MS,
+            findCreatedResourceFn: (resv) =>
+                RoadmapModel.findOne({
                     userId: resv.userId,
                     createdAt: { $gte: resv.createdAt },
-                });
-
-                if (recentRoadmap) {
-                    if (hasAtomicFindAndUpdate) {
-                        const done = await CoinReservationModel.findOneAndUpdate(
-                            { _id: resv._id, status: "reserved", fencingToken: expectedToken },
-                            {
-                                $set: { status: "completed", resourceId: String(recentRoadmap._id) },
-                                $inc: { fencingToken: 1 },
-                            },
-                            { returnDocument: "after" }
-                        );
-                        if (done) completed++;
-                    } else {
-                        await CoinReservationModel.updateOne(
-                            { _id: resv._id, status: "reserved" },
-                            { $set: { status: "completed", resourceId: String(recentRoadmap._id) } }
-                        );
-                        completed++;
-                    }
-                } else {
-                    if (hasAtomicFindAndUpdate) {
-                        const claimedForRefund = await CoinReservationModel.findOneAndUpdate(
-                            { _id: resv._id, status: "reserved", fencingToken: expectedToken },
-                            {
-                                $set: { status: "refunded" },
-                                $inc: { fencingToken: 1 },
-                            },
-                            { returnDocument: "after" }
-                        );
-                        if (!claimedForRefund) continue;
-
-                        const refundRes = await refundCoinsFn({
-                            userId: resv.userId,
-                            action: "ROADMAP_GENERATE",
-                            reservationId: resv.reservationId,
-                        });
-                        if (refundRes) {
-                            refunded++;
-                        } else {
-                            await CoinReservationModel.updateOne(
-                                { _id: resv._id },
-                                { $set: { status: "failed" } }
-                            );
-                        }
-                    } else {
-                        const refundRes = await refundCoinsFn({
-                            userId: resv.userId,
-                            action: "ROADMAP_GENERATE",
-                            reservationId: resv.reservationId,
-                        });
-                        await CoinReservationModel.updateOne(
-                            { _id: resv._id, status: "reserved" },
-                            { $set: { status: refundRes ? "refunded" : "failed" } }
-                        );
-                        if (refundRes) refunded++;
-                    }
-                }
-            } catch (err) {
-                console.warn(`Roadmap reservation reconciliation warning (${resv.reservationId}):`, err.message);
-            }
-        }
-
-        return { checked: stale.length, completed, refunded };
-    };
+                }),
+            refundCoinsFn,
+            logPrefix: "Roadmap",
+        });
 }
 
 export const reconcileStaleRoadmapReservations = createReconcileStaleRoadmapReservations();

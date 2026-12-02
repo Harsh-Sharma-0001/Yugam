@@ -31,8 +31,16 @@ const coinReservationSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["reserved", "completed", "refunded", "failed"],
+      enum: ["reserved", "refund_pending", "completed", "refunded", "failed"],
       default: "reserved",
+      index: true,
+    },
+    refundAttempts: {
+      type: Number,
+      default: 0,
+    },
+    refundLeaseExpiresAt: {
+      type: Date,
       index: true,
     },
     resourceId: {
@@ -68,6 +76,7 @@ coinReservationSchema.index(
   }
 );
 coinReservationSchema.index({ status: 1, leaseExpiresAt: 1 });
+coinReservationSchema.index({ status: 1, refundLeaseExpiresAt: 1 });
 coinReservationSchema.index({ status: 1, createdAt: 1 });
 
 const CoinReservation = mongoose.model("RoadmapCoinReservation", coinReservationSchema);

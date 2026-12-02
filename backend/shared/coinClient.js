@@ -71,9 +71,20 @@ export const refundCoins = async ({
     });
 
     const data = await response.json().catch(() => ({}));
-    return data;
+    if (!response.ok || data?.success === false) {
+      console.warn("[CoinClient] Refund rejected by Auth Service", {
+        status: response.status,
+        action,
+      });
+      return null;
+    }
+
+    return { ok: true, success: true, ...data };
   } catch (err) {
-    console.error(`Automatic coin refund error for reservation ${reservationId}:`, err);
+    console.error("[CoinClient] Automatic coin refund request failed", {
+      action,
+      error: err?.name || err?.message || "UnknownError",
+    });
     return null;
   }
 };

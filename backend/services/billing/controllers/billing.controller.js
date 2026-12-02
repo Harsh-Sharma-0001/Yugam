@@ -134,6 +134,7 @@ async function lockAndCreditOrder({
     signature,
     sessionId,
     webhookEventId,
+    allowExpired = false,
     fetchFn = globalThis.fetch,
 }) {
     const staleThreshold = new Date(Date.now() - STALE_LOCK_WINDOW_MS);
@@ -143,14 +144,25 @@ async function lockAndCreditOrder({
     };
     if (paymentId) setFields.razorpayPaymentId = paymentId;
     if (signature) setFields.razorpaySignature = signature;
+    if (allowExpired && order?.status === "expired") {
+        setFields.reopenedFromExpired = true;
+    }
+
+    const claimableFilter = allowExpired
+        ? [
+              { status: "created" },
+              { status: "expired" },
+              { status: "processing", processingStartedAt: { $lt: staleThreshold } },
+          ]
+        : [
+              { status: "created" },
+              { status: "processing", processingStartedAt: { $lt: staleThreshold } },
+          ];
 
     const lockedOrder = await BillingModel.findOneAndUpdate(
         {
             _id: order._id,
-            $or: [
-                { status: "created" },
-                { status: "processing", processingStartedAt: { $lt: staleThreshold } },
-            ],
+            $or: claimableFilter,
         },
         { $set: setFields },
         { returnDocument: "after" }
@@ -276,6 +288,12 @@ export function createVerifyPaymentHandler({
                     message: "Payment failed and cannot be credited.",
                 });
             }
+            if (existingOrder.status === "expired") {
+                return res.status(410).json({
+                    success: false,
+                    message: "Order has expired. Please initiate a new payment.",
+                });
+            }
 
             // Step C — Atomic Lock (created / stale processing -> processing, 30s stale recovery)
             const lockResult = await lockAndCreditOrder({
@@ -287,7 +305,7 @@ export function createVerifyPaymentHandler({
             });
 
             if (!lockResult.locked) {
-                // Issue 05: Re-fetch latest state and respond accurately
+                // Issue 05 & P2-01: Re-fetch latest state and respond explicitly per status
                 const latest = lockResult.latestOrder;
                 if (latest?.status === "paid") {
                     return res.status(200).json({
@@ -299,6 +317,12 @@ export function createVerifyPaymentHandler({
                     return res.status(400).json({
                         success: false,
                         message: latest.failureReason || "Payment has failed.",
+                    });
+                }
+                if (latest?.status === "expired") {
+                    return res.status(410).json({
+                        success: false,
+                        message: "Order has expired. Please initiate a new payment.",
                     });
                 }
                 return res.status(202).json({
@@ -537,6 +561,7 @@ export function createRazorpayWebhookHandler({
                     BillingModel,
                     order: existingOrder,
                     paymentId,
+                    allowExpired: true,
                     fetchFn,
                 });
 

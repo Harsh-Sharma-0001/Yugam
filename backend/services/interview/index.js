@@ -19,6 +19,7 @@ import { verifyGatewayOrigin } from "./middleware/gatewayAuth.js";
 import redis from "../../shared/redis/redis.js";
 import { initLiveRoomSocket } from "./socket/liveRoom.socket.js";
 import { processPendingNotifications } from "./services/email.service.js";
+import { reconcileStaleInterviewReservations } from "./controllers/interview.controller.js";
 import { createSanitizedErrorHandler } from "../../shared/middleware/errorHandler.js";
 
 const app = express();
@@ -85,6 +86,11 @@ const startServer = async () => {
                         await processPendingNotifications();
                     } catch (err) {
                         console.warn("Background email notification worker warning:", err.message);
+                    }
+                    try {
+                        await reconcileStaleInterviewReservations();
+                    } catch (err) {
+                        console.warn("Interview reservation reconciliation worker warning:", err.message);
                     }
                 }, 60_000);
                 emailWorkerInterval.unref();

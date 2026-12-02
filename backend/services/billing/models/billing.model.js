@@ -45,6 +45,10 @@ const billingSchema = new mongoose.Schema({
     paidAt: Date,
     failedAt: Date,
     failureReason: String,
+    reopenedFromExpired: {
+      type: Boolean,
+      default: false,
+    },
     webhookEventsProcessed: {
       type: [String],
       default: [],

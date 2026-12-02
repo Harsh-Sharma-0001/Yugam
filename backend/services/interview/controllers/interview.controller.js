@@ -6,6 +6,7 @@ import graph from "../graph/graph.js";
 import Interview from "../models/interview.model.js";
 import LiveInterview from "../models/liveInterview.model.js";
 import ScheduledInterview from "../models/scheduledInterview.model.js";
+import CoinReservation from "../models/coinReservation.model.js";
 import { deductCoins, refundCoins } from "../utils/coinClient.js";
 import { getInterviewCacheKey, invalidateInterviewCache, clampScore } from "../utils/cacheKeys.js";
 import { evaluateDomainScores } from "../utils/domainClassifier.js";
@@ -13,132 +14,282 @@ import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
 import { sanitizeInterviewFeedbackOutput } from "../agents/feedback.agent.js";
 import { sanitizeInterviewSummaryOutput } from "../agents/summary.agent.js";
+import {
+    executeTwoPhaseRefund,
+    reconcileStaleReservations,
+} from "../../../shared/utils/coinReservationHelper.js";
 
 const INTERVIEW_LLM_TIMEOUT_MS = 20_000;
+export const INTERVIEW_RESERVATION_LEASE_MS = 5 * 60 * 1000;
 
-export const startInterview = async (req, res) => {
-    let reservationId;
-    let deductedCoins = false;
-    const userId = req.headers["x-user-id"];
-    const sessionId = req.headers["x-session-id"];
+export function createStartInterviewHandler({
+    CoinReservationModel = CoinReservation,
+    InterviewModel = Interview,
+    graphInvokeFn = (input) => graph.invoke(input),
+    deductCoinsFn = deductCoins,
+    refundCoinsFn = refundCoins,
+    redisClient = redis,
+} = {}) {
+    return async (req, res) => {
+        let reservationId;
+        let reservationRecord = null;
+        let deductedCoins = false;
+        const userId = req.headers["x-user-id"];
+        const sessionId = req.headers["x-session-id"];
 
-    try {
-        let {
-            type,
-            role,
-            useResume = false,
-            resume = {}, } = req.body;
-
-        if (!type || !role) {
-            return res.status(400).json({
-                success: false,
-                message: "Interview type and role are required",
-            });
-        }
-
-        // Deduct INTERVIEW_START coins BEFORE calling LLM
-        reservationId = crypto.randomUUID();
-        let coinRes;
         try {
-            coinRes = await deductCoins({
-                userId,
-                action: "INTERVIEW_START",
-                reservationId,
-                sessionId,
-            });
-            deductedCoins = true;
-        } catch (coinErr) {
-            if (coinErr.status === 402) {
-                return res.status(402).json({
+            let {
+                type,
+                role,
+                useResume = false,
+                resume = {},
+            } = req.body;
+
+            if (!type || !role) {
+                return res.status(400).json({
                     success: false,
-                    message: "Insufficient interview coins.",
-                    interviewCoin: coinErr.data?.interviewCoin,
-                    required: coinErr.data?.required || 50,
+                    message: "Interview type and role are required",
                 });
             }
-            throw coinErr;
-        }
 
-        let activeResume = resume;
-        if (useResume && (!activeResume || !activeResume.skills || activeResume.skills.length === 0)) {
-            try {
-                const cached = await redis.get(`resume:${userId}`);
-                if (cached) {
-                    activeResume = JSON.parse(cached);
-                }
-            } catch (cacheErr) {
-                console.error("Interview redis resume cache error:", cacheErr);
-            }
-        }
-
-        const result = await withTimeout(
-            () =>
-                graph.invoke({
-                    action: "start",
-                    role,
-                    type,
-                    useResume: Boolean(useResume && activeResume),
-                    resume: activeResume || {},
-                }),
-            INTERVIEW_LLM_TIMEOUT_MS,
-            "Interview start LLM",
-            504
-        );
-
-        const questions = result.questions;
-
-        if (!questions || questions.length === 0) {
-            throw new Error("Failed to generate interview questions");
-        }
-
-        const userInstitutionId = req.headers["x-institution-id"] || req.institutionId || "DEFAULT_COLLEGE";
-        const userRole = req.headers["x-user-role"] || req.userRole || "student";
-
-        const interview = await Interview.create({
-            userId,
-            institutionId: userInstitutionId,
-            type,
-            role,
-            useResume,
-            questions,
-            currentQuestion: 0,
-            status: "in-progress",
-        });
-
-        await invalidateInterviewCache(redis, {
-            userId,
-            institutionId: userInstitutionId,
-            userRole,
-        });
-
-        return res.status(200).json({
-            success: true,
-            interviewId: interview._id,
-            currentQuestion: 0,
-            totalQuestions: interview.questions.length,
-            question: interview.questions[0],
-            interviewCoin: coinRes?.interviewCoin,
-        });
-    } catch (error) {
-        console.error("startInterview error:", error);
-
-        // Automatic refund if coins were deducted
-        let refundedBalance;
-        if (deductedCoins && reservationId) {
-            const refundRes = await refundCoins({
-                userId,
-                action: "INTERVIEW_START",
+            // Persist CoinReservation BEFORE deducting coins (P0-01)
+            reservationId = crypto.randomUUID();
+            const initialLease = new Date(Date.now() + INTERVIEW_RESERVATION_LEASE_MS);
+            reservationRecord = await CoinReservationModel.create({
+                userId: String(userId),
+                feature: "INTERVIEW_START",
                 reservationId,
-                sessionId,
+                amount: 50,
+                status: "reserved",
+                leaseExpiresAt: initialLease,
+                fencingToken: 1,
             });
-            refundedBalance = refundRes?.interviewCoin;
-        }
 
-        return sendSanitizedError(res, error, "Failed to start interview", 500, {
-            interviewCoin: refundedBalance,
+            // Deduct INTERVIEW_START coins BEFORE calling LLM
+            let coinRes;
+            try {
+                coinRes = await deductCoinsFn({
+                    userId,
+                    action: "INTERVIEW_START",
+                    reservationId,
+                    sessionId,
+                });
+                deductedCoins = true;
+            } catch (coinErr) {
+                await CoinReservationModel.updateOne(
+                    { reservationId },
+                    { $set: { status: "failed" } }
+                ).catch(() => {});
+
+                if (coinErr.status === 402) {
+                    return res.status(402).json({
+                        success: false,
+                        message: "Insufficient interview coins.",
+                        interviewCoin: coinErr.data?.interviewCoin,
+                        required: coinErr.data?.required || 50,
+                    });
+                }
+                throw coinErr;
+            }
+
+            let activeResume = resume;
+            if (useResume && (!activeResume || !activeResume.skills || activeResume.skills.length === 0)) {
+                try {
+                    const cached = await redisClient.get(`resume:${userId}`);
+                    if (cached) {
+                        activeResume = JSON.parse(cached);
+                    }
+                } catch (cacheErr) {
+                    console.error("Interview redis resume cache error:", cacheErr);
+                }
+            }
+
+            const fencingToken = Number(reservationRecord?.fencingToken ?? 1);
+            const refreshLease = () =>
+                CoinReservationModel.updateOne(
+                    { reservationId, status: "reserved", fencingToken },
+                    { $set: { leaseExpiresAt: new Date(Date.now() + INTERVIEW_RESERVATION_LEASE_MS) } }
+                ).catch(() => {});
+
+            const leaseTimer = setInterval(refreshLease, Math.floor(INTERVIEW_RESERVATION_LEASE_MS / 2));
+            leaseTimer.unref?.();
+
+            let result;
+            try {
+                result = await withTimeout(
+                    () =>
+                        graphInvokeFn({
+                            action: "start",
+                            role,
+                            type,
+                            useResume: Boolean(useResume && activeResume),
+                            resume: activeResume || {},
+                        }),
+                    INTERVIEW_LLM_TIMEOUT_MS,
+                    "Interview start LLM",
+                    504
+                );
+                await refreshLease();
+            } finally {
+                clearInterval(leaseTimer);
+            }
+
+            const questions = result.questions;
+
+            if (!questions || questions.length === 0) {
+                throw new Error("Failed to generate interview questions");
+            }
+
+            const userInstitutionId = req.headers["x-institution-id"] || req.institutionId || "DEFAULT_COLLEGE";
+            const userRole = req.headers["x-user-role"] || req.userRole || "student";
+
+            const interview = await InterviewModel.create({
+                userId,
+                institutionId: userInstitutionId,
+                type,
+                role,
+                useResume,
+                questions,
+                currentQuestion: 0,
+                status: "in-progress",
+            });
+
+            const responseSnapshot = {
+                success: true,
+                interviewId: interview._id,
+                currentQuestion: 0,
+                totalQuestions: interview.questions.length,
+                question: interview.questions[0],
+                interviewCoin: coinRes?.interviewCoin,
+            };
+
+            if (reservationRecord) {
+                if (typeof CoinReservationModel.findOneAndUpdate === "function") {
+                    const completedDoc = await CoinReservationModel.findOneAndUpdate(
+                        { reservationId, status: "reserved", fencingToken },
+                        {
+                            $set: {
+                                status: "completed",
+                                resourceId: String(interview?._id || ""),
+                                responseSnapshot,
+                            },
+                            $inc: { fencingToken: 1 },
+                        },
+                        { returnDocument: "after" }
+                    );
+
+                    if (!completedDoc) {
+                        const latestResv = await CoinReservationModel.findOne({ reservationId }).catch(() => null);
+                        deductedCoins = false;
+                        try {
+                            coinRes = await deductCoinsFn({
+                                userId,
+                                action: "INTERVIEW_START",
+                                reservationId: `${reservationId}:reclaim-${latestResv?.fencingToken ?? fencingToken + 1}`,
+                                sessionId,
+                            });
+                            responseSnapshot.interviewCoin = coinRes?.interviewCoin;
+                            await CoinReservationModel.updateOne(
+                                { reservationId },
+                                {
+                                    $set: {
+                                        status: "completed",
+                                        resourceId: String(interview?._id || ""),
+                                        responseSnapshot,
+                                        fencingToken: Number(latestResv?.fencingToken ?? fencingToken) + 1,
+                                    },
+                                }
+                            ).catch(() => {});
+                        } catch (reclaimErr) {
+                            if (reclaimErr?.status === 402) {
+                                return res.status(402).json({
+                                    success: false,
+                                    message: "Reservation lease expired and was refunded; insufficient coins to finalize.",
+                                    interviewCoin: reclaimErr.data?.interviewCoin,
+                                    required: reclaimErr.data?.required || 50,
+                                });
+                            }
+                            return res.status(409).json({
+                                success: false,
+                                message: "Reservation lease expired and was already refunded. Please retry.",
+                            });
+                        }
+                    }
+                } else {
+                    await CoinReservationModel.updateOne(
+                        { reservationId, status: "reserved" },
+                        {
+                            $set: {
+                                status: "completed",
+                                resourceId: String(interview?._id || ""),
+                                responseSnapshot,
+                            },
+                        }
+                    );
+                }
+            }
+
+            await invalidateInterviewCache(redisClient, {
+                userId,
+                institutionId: userInstitutionId,
+                userRole,
+            });
+
+            return res.status(200).json(responseSnapshot);
+        } catch (error) {
+            console.error("startInterview error:", error);
+
+            // Durable two-phase refund if coins were deducted
+            let refundedBalance;
+            if (deductedCoins && reservationId) {
+                const refundOutcome = await executeTwoPhaseRefund({
+                    CoinReservationModel,
+                    reservationId,
+                    userId,
+                    action: "INTERVIEW_START",
+                    sessionId,
+                    fencingToken: Number(reservationRecord?.fencingToken ?? 1),
+                    refundCoinsFn,
+                });
+                refundedBalance = refundOutcome.refundedBalance;
+            } else if (reservationId) {
+                await CoinReservationModel.updateOne(
+                    { reservationId },
+                    { $set: { status: "failed" } }
+                ).catch(() => {});
+            }
+
+            return sendSanitizedError(res, error, "Failed to start interview", 500, {
+                interviewCoin: refundedBalance,
+            });
+        }
+    };
+}
+
+export const startInterview = createStartInterviewHandler();
+
+export function createReconcileStaleInterviewReservations({
+    CoinReservationModel = CoinReservation,
+    InterviewModel = Interview,
+    refundCoinsFn = refundCoins,
+} = {}) {
+    return async () =>
+        reconcileStaleReservations({
+            CoinReservationModel,
+            feature: "INTERVIEW_START",
+            action: "INTERVIEW_START",
+            leaseMs: INTERVIEW_RESERVATION_LEASE_MS,
+            findCreatedResourceFn: (resv) =>
+                InterviewModel.findOne({
+                    userId: resv.userId,
+                    createdAt: { $gte: resv.createdAt },
+                }),
+            refundCoinsFn,
+            logPrefix: "Interview",
         });
-    }
-};
+}
+
+export const reconcileStaleInterviewReservations = createReconcileStaleInterviewReservations();
 
 
 export const submitAnswer = async (req, res) => {

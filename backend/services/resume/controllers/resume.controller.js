@@ -18,6 +18,10 @@ import {
 import { validatePdfBuffer } from "../utils/pdfValidator.js";
 import { sendSanitizedError } from "../../../shared/middleware/errorHandler.js";
 import { withTimeout } from "../../../shared/utils/asyncTimeout.js";
+import {
+  executeTwoPhaseRefund,
+  reconcileStaleReservations,
+} from "../../../shared/utils/coinReservationHelper.js";
 export { validatePdfBuffer };
 
 export const RESUME_CACHE_TTL_SECONDS = 3600;
@@ -433,21 +437,19 @@ export function createUploadResumeHandler({
     } catch (error) {
       console.error("Resume Upload Error:", error);
 
-      // Automatic refund if coins were deducted
+      // Durable two-phase refund if coins were deducted
       let refundedBalance;
       if (deductedCoins && reservationId) {
-        const refundRes = await refundCoinsFn({
+        const refundOutcome = await executeTwoPhaseRefund({
+          CoinReservationModel,
+          reservationId,
           userId,
           action: "RESUME_SCORE",
-          reservationId,
           sessionId,
+          fencingToken: Number(reservationRecord?.fencingToken ?? 1),
+          refundCoinsFn,
         });
-        refundedBalance = refundRes?.interviewCoin;
-
-        await CoinReservationModel.updateOne(
-          { reservationId },
-          { $set: { status: refundRes ? "refunded" : "failed" } }
-        ).catch(() => {});
+        refundedBalance = refundOutcome.refundedBalance;
       } else if (reservationId) {
         await CoinReservationModel.updateOne(
           { reservationId },
@@ -656,112 +658,20 @@ export function createReconcileStaleResumeReservations({
   ResumeModel = Resume,
   refundCoinsFn = refundCoins,
 } = {}) {
-  return async () => {
-    const now = new Date();
-    const fiveMinutesAgo = new Date(now.getTime() - RESERVATION_LEASE_MS);
-    const hasAtomicFindAndUpdate = typeof CoinReservationModel.findOneAndUpdate === "function";
-
-    const query = hasAtomicFindAndUpdate
-      ? {
-          feature: "RESUME_SCORE",
-          status: "reserved",
-          $or: [
-            { leaseExpiresAt: { $lte: now } },
-            { leaseExpiresAt: { $exists: false }, createdAt: { $lt: fiveMinutesAgo } },
-          ],
-        }
-      : {
-          feature: "RESUME_SCORE",
-          status: "reserved",
-          createdAt: { $lt: fiveMinutesAgo },
-        };
-
-    const stale = await CoinReservationModel.find(query)
-      .sort({ createdAt: 1 })
-      .limit(50);
-
-    if (!stale || stale.length === 0) {
-      return { checked: 0, completed: 0, refunded: 0 };
-    }
-
-    let completed = 0;
-    let refunded = 0;
-
-    for (const resv of stale) {
-      try {
-        if (resv.leaseExpiresAt && new Date(resv.leaseExpiresAt) > now) {
-          continue;
-        }
-
-        const expectedToken = Number(resv.fencingToken ?? 1);
-        const recentResume = await ResumeModel.findOne({
+  return async () =>
+    reconcileStaleReservations({
+      CoinReservationModel,
+      feature: "RESUME_SCORE",
+      action: "RESUME_SCORE",
+      leaseMs: RESERVATION_LEASE_MS,
+      findCreatedResourceFn: (resv) =>
+        ResumeModel.findOne({
           userId: resv.userId,
           updatedAt: { $gte: resv.createdAt },
-        });
-
-        if (recentResume) {
-          if (hasAtomicFindAndUpdate) {
-            const done = await CoinReservationModel.findOneAndUpdate(
-              { _id: resv._id, status: "reserved", fencingToken: expectedToken },
-              {
-                $set: { status: "completed", resourceId: String(recentResume._id) },
-                $inc: { fencingToken: 1 },
-              },
-              { returnDocument: "after" }
-            );
-            if (done) completed++;
-          } else {
-            await CoinReservationModel.updateOne(
-              { _id: resv._id, status: "reserved" },
-              { $set: { status: "completed", resourceId: String(recentResume._id) } }
-            );
-            completed++;
-          }
-        } else {
-          if (hasAtomicFindAndUpdate) {
-            const claimedForRefund = await CoinReservationModel.findOneAndUpdate(
-              { _id: resv._id, status: "reserved", fencingToken: expectedToken },
-              {
-                $set: { status: "refunded" },
-                $inc: { fencingToken: 1 },
-              },
-              { returnDocument: "after" }
-            );
-            if (!claimedForRefund) continue;
-
-            const refundRes = await refundCoinsFn({
-              userId: resv.userId,
-              action: "RESUME_SCORE",
-              reservationId: resv.reservationId,
-            });
-            if (refundRes) {
-              refunded++;
-            } else {
-              await CoinReservationModel.updateOne(
-                { _id: resv._id },
-                { $set: { status: "failed" } }
-              );
-            }
-          } else {
-            const refundRes = await refundCoinsFn({
-              userId: resv.userId,
-              action: "RESUME_SCORE",
-              reservationId: resv.reservationId,
-            });
-            await CoinReservationModel.updateOne(
-              { _id: resv._id, status: "reserved" },
-              { $set: { status: refundRes ? "refunded" : "failed" } }
-            );
-            if (refundRes) refunded++;
-          }
-        }
-      } catch (err) {
-        console.warn(`Resume reservation reconciliation warning (${resv.reservationId}):`, err.message);
-      }
-    }
-
-    return { checked: stale.length, completed, refunded };
-  };
+        }),
+      refundCoinsFn,
+      logPrefix: "Resume",
+    });
 }
 
 export const reconcileStaleResumeReservations = createReconcileStaleResumeReservations();

@@ -70,11 +70,37 @@ function isLocalHostname(hostname) {
   );
 }
 
-function parseOriginsList(rawOrigin) {
-  return trimStr(rawOrigin)
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+function parseFirebaseServiceAccount(envSource) {
+  const rawJson = trimStr(envSource.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const rawBase64 = trimStr(envSource.FIREBASE_SERVICE_ACCOUNT_BASE64);
+
+  if (!rawJson && !rawBase64) {
+    return { valid: false, reason: "missing" };
+  }
+
+  const candidate = rawJson || rawBase64;
+  let parsed = null;
+  try {
+    if (candidate.startsWith("{")) {
+      parsed = JSON.parse(candidate);
+    } else {
+      const decoded = Buffer.from(candidate, "base64").toString("utf8");
+      parsed = JSON.parse(decoded);
+    }
+  } catch {
+    return { valid: false, reason: "invalid_json" };
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    !trimStr(parsed.project_id) ||
+    !trimStr(parsed.private_key)
+  ) {
+    return { valid: false, reason: "incomplete_fields" };
+  }
+
+  return { valid: true };
 }
 
 function validateMongoUri(uriValue, label, errors) {
@@ -126,54 +152,31 @@ export function validateProductionEnvironment(env = process.env) {
     );
   }
 
-  const hasJwtSecret = trimStr(source.JWT_SECRET).length > 0;
-  const hasFirebaseCreds =
-    !isWeakOrPlaceholderSecret(source.FIREBASE_SERVICE_ACCOUNT_JSON, 20) ||
-    !isWeakOrPlaceholderSecret(source.FIREBASE_SERVICE_ACCOUNT_BASE64, 20);
-
-  if (hasJwtSecret && isWeakOrPlaceholderSecret(source.JWT_SECRET, 24)) {
+  const firebaseCheck = parseFirebaseServiceAccount(source);
+  if (!firebaseCheck.valid) {
     errors.push(
-      "JWT_SECRET uses a weak/placeholder value or is shorter than 24 characters."
-    );
-  }
-  if (!hasJwtSecret && !hasFirebaseCreds) {
-    errors.push(
-      "Authentication configuration missing: provide JWT_SECRET or valid FIREBASE_SERVICE_ACCOUNT_JSON / FIREBASE_SERVICE_ACCOUNT_BASE64."
+      "Firebase Admin credentials invalid or missing: set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_SERVICE_ACCOUNT_BASE64 with valid JSON containing project_id and private_key."
     );
   }
 
-  // 3. MongoDB URIs (supports unified MONGO_URI or Yugam per-service MONGODB_URL_* configuration)
-  const hasGenericMongo = trimStr(source.MONGO_URI).length > 0;
-  const presentPerServiceMongo = MONGO_SERVICE_ENV_KEYS.filter(
-    (k) => trimStr(source[k]).length > 0
-  );
-
-  if (hasGenericMongo) {
-    validateMongoUri(source.MONGO_URI, "MONGO_URI", errors);
-  } else if (presentPerServiceMongo.length > 0) {
-    for (const key of MONGO_SERVICE_ENV_KEYS) {
-      if (!trimStr(source[key])) {
-        errors.push(`${key} is missing (all per-service MongoDB URLs are required when MONGO_URI is unset).`);
-      } else {
-        validateMongoUri(source[key], key, errors);
-      }
+  // 3. Per-service MongoDB URIs (exact 1:1 parity with backend/docker-compose.yml)
+  for (const key of MONGO_SERVICE_ENV_KEYS) {
+    if (!trimStr(source[key])) {
+      errors.push(`${key} is missing (docker-compose requires all 5 per-service MongoDB URLs).`);
+    } else {
+      validateMongoUri(source[key], key, errors);
     }
-  } else {
-    errors.push(
-      "Database URI missing: configure MONGO_URI or all per-service MONGODB_URL_* variables."
-    );
   }
 
-  // 4. Redis authentication & connectivity
+  // 4. Redis authentication & connectivity (docker-compose constructs REDIS_URL from REDIS_PASSWORD)
   const redisPassword = trimStr(source.REDIS_PASSWORD);
   const redisUrl = trimStr(source.REDIS_URL);
-  const hasEmbeddedPass = hasEmbeddedRedisPassword(redisUrl);
 
-  if (!redisPassword && !hasEmbeddedPass) {
+  if (!redisPassword) {
     errors.push(
-      "Production Redis authentication missing: set REDIS_PASSWORD or embed credentials in REDIS_URL."
+      "REDIS_PASSWORD is required in production to match docker-compose Redis authentication."
     );
-  } else if (redisPassword && isWeakOrPlaceholderSecret(redisPassword, 8)) {
+  } else if (isWeakOrPlaceholderSecret(redisPassword, 8)) {
     errors.push(
       "REDIS_PASSWORD uses a weak/placeholder value or is shorter than 8 characters."
     );
@@ -183,9 +186,13 @@ export function validateProductionEnvironment(env = process.env) {
     warnings.push("REDIS_URL targets localhost/127.0.0.1; verify multi-replica containers share external Redis.");
   }
 
-  // 5. External AI, Razorpay & Brevo transactional keys
+  // 5. External AI, Razorpay, YouTube & Brevo keys
   if (isWeakOrPlaceholderSecret(source.GROQ_API_KEY, 16)) {
     errors.push("GROQ_API_KEY is missing or uses a placeholder value.");
+  }
+
+  if (isWeakOrPlaceholderSecret(source.YOUTUBE_API_KEY, 16)) {
+    warnings.push("YOUTUBE_API_KEY is missing or uses a placeholder; roadmap video enrichment will fall back to search links.");
   }
 
   const rzpKeyId = trimStr(source.RAZORPAY_KEY_ID);
@@ -210,30 +217,27 @@ export function validateProductionEnvironment(env = process.env) {
     warnings.push("EMAIL_NOTIFICATIONS_ENABLED is set to false; scheduling emails will not dispatch.");
   }
 
-  // 6. CORS / Frontend origins & Codebox sandbox URL
-  const originsRaw = trimStr(source.FRONTEND_URL) || trimStr(source.CORS_ORIGIN);
-  const originLabel = trimStr(source.FRONTEND_URL) ? "FRONTEND_URL" : "CORS_ORIGIN";
-  if (!originsRaw) {
-    errors.push("FRONTEND_URL (or CORS_ORIGIN) must be configured with HTTPS origin(s) in production.");
+  // 6. CORS / Single Frontend origin & Codebox sandbox URL + token
+  const frontendUrlRaw = trimStr(source.FRONTEND_URL);
+  if (!frontendUrlRaw) {
+    errors.push("FRONTEND_URL must be configured as a single HTTPS origin in production.");
+  } else if (frontendUrlRaw.includes(",") || /\s/.test(frontendUrlRaw)) {
+    errors.push("FRONTEND_URL must be a single origin (comma-separated lists are unsupported by gateway CORS).");
+  } else if (frontendUrlRaw === "*") {
+    errors.push('FRONTEND_URL must not contain wildcard "*".');
   } else {
-    const origins = parseOriginsList(originsRaw);
-    for (const origin of origins) {
-      if (origin === "*") {
-        errors.push(`${originLabel} must not contain wildcard "*".`);
-        continue;
-      }
-      let parsedUrl = null;
-      try {
-        parsedUrl = new URL(origin);
-      } catch {
-        errors.push(`${originLabel} contains an invalid URL format.`);
-        continue;
-      }
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(frontendUrlRaw);
+    } catch {
+      errors.push("FRONTEND_URL contains an invalid URL format.");
+    }
+    if (parsedUrl) {
       if (parsedUrl.protocol !== "https:") {
-        errors.push(`${originLabel} entries must use https:// in production.`);
+        errors.push("FRONTEND_URL must use https:// in production.");
       }
       if (isLocalHostname(parsedUrl.hostname)) {
-        errors.push(`${originLabel} must not reference localhost/loopback in production.`);
+        errors.push("FRONTEND_URL must not reference localhost/loopback in production.");
       }
     }
   }
@@ -256,10 +260,9 @@ export function validateProductionEnvironment(env = process.env) {
         errors.push("CODEBOX_URL must not reference localhost, loopback, or host.docker.internal in production.");
       }
     }
-  }
-
-  if (codeboxUrl && !trimStr(source.CODEBOX_AUTH_TOKEN)) {
-    warnings.push("CODEBOX_AUTH_TOKEN is unset; verify internal sandbox authentication is enforced.");
+    if (isWeakOrPlaceholderSecret(source.CODEBOX_AUTH_TOKEN, 12)) {
+      errors.push("CODEBOX_AUTH_TOKEN is missing or uses a placeholder for configured CODEBOX_URL.");
+    }
   }
 
   // 7. WebRTC TURN credentials check

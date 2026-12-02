@@ -3,7 +3,15 @@ import assert from "node:assert/strict";
 import crypto from "crypto";
 
 import { validateProductionEnvironment } from "../scripts/verify-prod-env.js";
-import { createVerifyPaymentHandler } from "../services/billing/controllers/billing.controller.js";
+import {
+  createVerifyPaymentHandler,
+  createRazorpayWebhookHandler,
+} from "../services/billing/controllers/billing.controller.js";
+import { refundCoins } from "../shared/coinClient.js";
+import {
+  createStartInterviewHandler,
+  createReconcileStaleInterviewReservations,
+} from "../services/interview/controllers/interview.controller.js";
 import {
   createGenerateRoadmapHandler,
   createReconcileStaleRoadmapReservations,
@@ -58,7 +66,11 @@ function buildValidProdEnv(overrides = {}) {
     REQUIRE_MONGO_TRANSACTIONS: "true",
     INTERNAL_SERVICE_SECRET: "prod_internal_secret_9f8e7d6c5b4a3210",
     GATEWAY_INTERNAL_SECRET: "prod_gateway_secret_1a2b3c4d5e6f",
-    FIREBASE_SERVICE_ACCOUNT_JSON: '{"type":"service_account","project_id":"yugam-prod"}',
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+      type: "service_account",
+      project_id: "yugam-prod",
+      private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+    }),
     MONGODB_URL_AUTH: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_auth",
     MONGODB_URL_RESUME: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_resume",
     MONGODB_URL_INTERVIEW: "mongodb+srv://app:strongpass@cluster0.mongodb.net/yugam_interview",
@@ -67,6 +79,7 @@ function buildValidProdEnv(overrides = {}) {
     REDIS_URL: "rediss://default:StrongRedisPass123!@redis.prod.internal:6379",
     REDIS_PASSWORD: "StrongRedisPass123!",
     GROQ_API_KEY: "gsk_prod_valid_998877665544332211",
+    YOUTUBE_API_KEY: "AIzaSyProdValidYouTubeKey12345",
     RAZORPAY_KEY_ID: "rzp_live_ABC123XYZ789",
     RAZORPAY_KEY_SECRET: "rzp_live_secret_key_99887766",
     RAZORPAY_WEBHOOK_SECRET: "rzp_webhook_secret_55443322",
@@ -82,18 +95,33 @@ function buildValidProdEnv(overrides = {}) {
 
 describe("Production Smoke & Concurrency E2E Suite", () => {
   describe("1. Pre-Flight Environment Validator (verify-prod-env)", () => {
-    it("accepts complete valid Yugam production config without mutating input", () => {
+    it("accepts complete valid Yugam Compose production config without mutating input", () => {
       const env = buildValidProdEnv();
       const snapshot = { ...env };
       const result = validateProductionEnvironment(env);
 
-      assert.equal(result.ok, true);
+      assert.equal(result.ok, true, `Unexpected errors: ${result.errors.join("; ")}`);
       assert.deepEqual(result.errors, []);
       assert.deepEqual(env, snapshot);
     });
 
-    it("accepts unified MONGO_URI + JWT_SECRET deployment config", () => {
-      const env = buildValidProdEnv({
+    it("accepts base64 FIREBASE_SERVICE_ACCOUNT_BASE64 and rejects Compose mismatches (MONGO_URI-only, JWT-only, missing REDIS_PASSWORD, multi-origin FRONTEND_URL, missing CODEBOX_AUTH_TOKEN)", () => {
+      const encodedFirebase = Buffer.from(
+        JSON.stringify({
+          type: "service_account",
+          project_id: "yugam-prod",
+          private_key: "-----BEGIN PRIVATE KEY-----\nMOCK\n-----END PRIVATE KEY-----\n",
+        }),
+        "utf8"
+      ).toString("base64");
+
+      const validBase64Env = buildValidProdEnv({
+        FIREBASE_SERVICE_ACCOUNT_JSON: "",
+        FIREBASE_SERVICE_ACCOUNT_BASE64: encodedFirebase,
+      });
+      assert.equal(validateProductionEnvironment(validBase64Env).ok, true);
+
+      const mismatchEnv = buildValidProdEnv({
         MONGO_URI: "mongodb+srv://user:pass@atlas.mongodb.net/yugam",
         MONGODB_URL_AUTH: "",
         MONGODB_URL_RESUME: "",
@@ -101,20 +129,33 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
         MONGODB_URL_ROADMAP: "",
         MONGODB_URL_BILLING: "",
         JWT_SECRET: "prod_jwt_signing_key_32chars_minimum!",
+        FIREBASE_SERVICE_ACCOUNT_JSON: "",
+        FIREBASE_SERVICE_ACCOUNT_BASE64: "",
+        REDIS_PASSWORD: "",
+        FRONTEND_URL: "https://app.yugam.io,https://admin.yugam.io",
+        CODEBOX_AUTH_TOKEN: "",
       });
-      const result = validateProductionEnvironment(env);
-      assert.equal(result.ok, true, `Unexpected errors: ${result.errors.join("; ")}`);
+
+      const res = validateProductionEnvironment(mismatchEnv);
+      assert.equal(res.ok, false);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /MONGODB_URL_AUTH/);
+      assert.match(joined, /MONGODB_URL_BILLING/);
+      assert.match(joined, /Firebase Admin/i);
+      assert.match(joined, /REDIS_PASSWORD/);
+      assert.match(joined, /FRONTEND_URL/);
+      assert.match(joined, /CODEBOX_AUTH_TOKEN/);
     });
 
-    it("rejects test keys, defaults, http CORS, localhost Codebox, missing Redis password & missing transactions", () => {
+    it("rejects test keys, defaults, http FRONTEND_URL, localhost Codebox, invalid Firebase JSON & missing transactions", () => {
       const secretToken = "yugam-internal-service-secret-key-2026";
       const result = validateProductionEnvironment({
         NODE_ENV: "development",
         REQUIRE_MONGO_TRANSACTIONS: "false",
         INTERNAL_SERVICE_SECRET: secretToken,
         GATEWAY_INTERNAL_SECRET: "changeme",
-        JWT_SECRET: "secret",
-        MONGO_URI: "mongodb://localhost:27017/yugam",
+        FIREBASE_SERVICE_ACCOUNT_JSON: '{"project_id":"only-id"}',
+        MONGODB_URL_AUTH: "mongodb://localhost:27017/yugam_auth",
         REDIS_URL: "redis://redis:6379",
         REDIS_PASSWORD: "",
         GROQ_API_KEY: "gsk_...",
@@ -124,6 +165,7 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
         BREVO_API_KEY: "xkeysib-...",
         FRONTEND_URL: "http://app.yugam.io",
         CODEBOX_URL: "http://host.docker.internal:3000",
+        CODEBOX_AUTH_TOKEN: "",
         TURN_URLS: "turn:turn.yugam.io:3478",
         TURN_STATIC_SECRET: "short",
       });
@@ -134,9 +176,10 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.match(joined, /REQUIRE_MONGO_TRANSACTIONS/);
       assert.match(joined, /INTERNAL_SERVICE_SECRET/);
       assert.match(joined, /GATEWAY_INTERNAL_SECRET/);
-      assert.match(joined, /JWT_SECRET/);
-      assert.match(joined, /MONGO_URI/);
-      assert.match(joined, /REDIS_PASSWORD|Redis/i);
+      assert.match(joined, /Firebase Admin/i);
+      assert.match(joined, /MONGODB_URL_AUTH/);
+      assert.match(joined, /MONGODB_URL_RESUME/);
+      assert.match(joined, /REDIS_PASSWORD/);
       assert.match(joined, /GROQ_API_KEY/);
       assert.match(joined, /RAZORPAY_KEY_ID/);
       assert.match(joined, /RAZORPAY_KEY_SECRET/);
@@ -144,6 +187,7 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.match(joined, /BREVO_API_KEY/);
       assert.match(joined, /FRONTEND_URL/);
       assert.match(joined, /CODEBOX_URL/);
+      assert.match(joined, /CODEBOX_AUTH_TOKEN/);
       assert.match(joined, /TURN_STATIC_SECRET/);
 
       // Security check: never echo raw secret value in error output
@@ -682,6 +726,261 @@ describe("Production Smoke & Concurrency E2E Suite", () => {
       assert.equal(disconnected, true);
       assert.equal(socketEvents[0].evt, "auth:revoked");
       assert.equal(socketEvents[0].data.reason, "ACCOUNT_SUSPENDED");
+    });
+  });
+
+  describe("6. Batch A Hardening: Durable refund_pending & Expired Webhook Recovery", () => {
+    it("refundCoins returns null on non-2xx/failed Auth responses and reconciler retries refund_pending until Auth returns 200", async () => {
+      // 1. Direct coinClient HTTP check
+      const failed500 = await refundCoins({
+        userId: "u-refund-1",
+        action: "ROADMAP_GENERATE",
+        reservationId: "resv-http-500",
+        fetchFn: async () => ({
+          ok: false,
+          status: 500,
+          json: async () => ({ message: "Auth DB timeout" }),
+        }),
+      });
+      assert.equal(failed500, null);
+
+      const failedLogical = await refundCoins({
+        userId: "u-refund-1",
+        action: "ROADMAP_GENERATE",
+        reservationId: "resv-logical-fail",
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ success: false, message: "Idempotency mismatch" }),
+        }),
+      });
+      assert.equal(failedLogical, null);
+
+      // 2. Controller keeps status = "refund_pending" when refund fails; reconciler retries it later
+      const records = new Map();
+      const makeAtomicModel = () => ({
+        async create(doc) {
+          const r = { ...doc, _id: `r-${records.size + 1}`, createdAt: new Date() };
+          records.set(r.reservationId, r);
+          return r;
+        },
+        async findOne(q) {
+          if (q.reservationId) return records.get(q.reservationId) || null;
+          return null;
+        },
+        async updateOne(filter, update) {
+          const rec =
+            (filter.reservationId && records.get(filter.reservationId)) ||
+            Array.from(records.values()).find((r) => r._id === filter._id);
+          if (!rec) return { matchedCount: 0, modifiedCount: 0 };
+          if (filter.status && rec.status !== filter.status) return { matchedCount: 0, modifiedCount: 0 };
+          if (update.$set) Object.assign(rec, update.$set);
+          if (update.$inc) {
+            for (const [k, v] of Object.entries(update.$inc)) rec[k] = (rec[k] || 0) + v;
+          }
+          return { matchedCount: 1, modifiedCount: 1 };
+        },
+        async findOneAndUpdate(filter, update) {
+          const rec =
+            (filter.reservationId && records.get(filter.reservationId)) ||
+            Array.from(records.values()).find((r) => r._id === filter._id);
+          if (!rec) return null;
+          if (filter.status && rec.status !== filter.status) return null;
+          if (filter.fencingToken !== undefined && Number(rec.fencingToken) !== Number(filter.fencingToken)) {
+            return null;
+          }
+          if (update.$set) Object.assign(rec, update.$set);
+          if (update.$inc) {
+            for (const [k, v] of Object.entries(update.$inc)) rec[k] = (rec[k] || 0) + v;
+          }
+          return { ...rec };
+        },
+        find(query) {
+          const matched = Array.from(records.values()).filter(
+            (r) => r.feature === query.feature && r.status === query.status
+          );
+          return {
+            sort() {
+              return this;
+            },
+            limit: async () => matched,
+          };
+        },
+      });
+
+      const MockModel = makeAtomicModel();
+      let authUp = false;
+      const flakyRefundFn = async (args) =>
+        refundCoins({
+          ...args,
+          fetchFn: async () =>
+            authUp
+              ? { ok: true, status: 200, json: async () => ({ success: true, interviewCoin: 120 }) }
+              : { ok: false, status: 503, json: async () => ({ message: "Auth unavailable" }) },
+        });
+
+      const startHandler = createStartInterviewHandler({
+        CoinReservationModel: MockModel,
+        InterviewModel: { findOne: async () => null, create: async (d) => d },
+        deductCoinsFn: async () => ({ interviewCoin: 70 }),
+        refundCoinsFn: flakyRefundFn,
+        graphInvokeFn: async () => {
+          throw new Error("Groq 504 timeout");
+        },
+      });
+
+      const failRes = createMockRes();
+      await startHandler(
+        {
+          headers: { "x-user-id": "user-iv-1", "x-institution-id": "INST_1" },
+          body: { type: "technical", role: "Backend" },
+        },
+        failRes
+      );
+      assert.equal(failRes.statusCode, 500);
+      assert.equal(failRes.body.interviewCoin, undefined);
+
+      const saved = Array.from(records.values())[0];
+      assert.equal(saved.status, "refund_pending", "Must stay refund_pending instead of false refunded/failed");
+      assert.equal(saved.refundAttempts, 1);
+
+      // Reconcile once while refundLease is expired and Auth comes back online
+      saved.refundLeaseExpiresAt = new Date(Date.now() - 10_000);
+      authUp = true;
+      const reconcileInterview = createReconcileStaleInterviewReservations({
+        CoinReservationModel: MockModel,
+        InterviewModel: { findOne: async () => null },
+        refundCoinsFn: flakyRefundFn,
+      });
+
+      const summary = await reconcileInterview();
+      assert.equal(summary.refunded, 1);
+      assert.equal(saved.status, "refunded");
+      assert.equal(saved.refundLeaseExpiresAt, null);
+    });
+
+    it("reopens expired billing order on delayed signed payment.captured webhook and returns 410 on verifyPayment for expired order", async () => {
+      const prevWebhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+      const prevKeySecret = process.env.RAZORPAY_KEY_SECRET;
+      process.env.RAZORPAY_WEBHOOK_SECRET = "wh_secret_batch_a";
+      process.env.RAZORPAY_KEY_SECRET = "rzp_key_secret_batch_a";
+
+      try {
+        const orderDoc = {
+          _id: "bill-exp-1",
+          userId: "user-exp-1",
+          amount: 499,
+          interviewCoins: 500,
+          razorpayOrderId: "order_expired_777",
+          status: "expired",
+          webhookEventsProcessed: [],
+        };
+
+        const MockBillingModel = {
+          findOne: async ({ razorpayOrderId, userId }) => {
+            if (razorpayOrderId !== orderDoc.razorpayOrderId) return null;
+            if (userId && userId !== orderDoc.userId) return null;
+            return { ...orderDoc };
+          },
+          findById: async (id) => (id === orderDoc._id ? { ...orderDoc } : null),
+          findOneAndUpdate: async (filter, update) => {
+            if (filter._id !== orderDoc._id) return null;
+            if (filter.$or) {
+              const matched = filter.$or.some((branch) => {
+                if (typeof branch.status === "string") return orderDoc.status === branch.status;
+                if (branch.status?.$in) return branch.status.$in.includes(orderDoc.status);
+                return false;
+              });
+              if (!matched) return null;
+            }
+            if (update.$set) Object.assign(orderDoc, update.$set);
+            if (update.$addToSet) {
+              for (const [k, v] of Object.entries(update.$addToSet)) {
+                if (!Array.isArray(orderDoc[k])) orderDoc[k] = [];
+                if (!orderDoc[k].includes(v)) orderDoc[k].push(v);
+              }
+            }
+            return { ...orderDoc };
+          },
+          updateOne: async () => ({ matchedCount: 1 }),
+        };
+
+        // 1. Client verifyPayment against expired order returns explicit 410 (never 202)
+        const verifyHandler = createVerifyPaymentHandler({ BillingModel: MockBillingModel });
+        const clientSig = crypto
+          .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+          .update(`${orderDoc.razorpayOrderId}|pay_exp_001`)
+          .digest("hex");
+
+        const verifyRes = createMockRes();
+        await verifyHandler(
+          {
+            headers: { "x-user-id": "user-exp-1" },
+            body: {
+              razorpay_order_id: orderDoc.razorpayOrderId,
+              razorpay_payment_id: "pay_exp_001",
+              razorpay_signature: clientSig,
+            },
+          },
+          verifyRes
+        );
+        assert.equal(verifyRes.statusCode, 410);
+        assert.equal(verifyRes.body.success, false);
+        assert.match(verifyRes.body.message, /expired/i);
+
+        // 2. Authoritative delayed payment.captured webhook reopens expired order & credits once
+        const webhookCredits = [];
+        const webhookHandler = createRazorpayWebhookHandler({
+          BillingModel: MockBillingModel,
+          fetchFn: async (_url, opts) => {
+            webhookCredits.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, json: async () => ({ success: true, interviewCoin: 500 }) };
+          },
+        });
+
+        const payload = {
+          id: "evt_exp_recover_1",
+          event: "payment.captured",
+          payload: {
+            payment: {
+              entity: {
+                id: "pay_exp_late_999",
+                order_id: orderDoc.razorpayOrderId,
+                amount: 49900,
+                currency: "INR",
+                status: "captured",
+              },
+            },
+          },
+        };
+        const rawBody = Buffer.from(JSON.stringify(payload), "utf8");
+        const whSig = crypto
+          .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+          .update(rawBody)
+          .digest("hex");
+
+        const whRes = createMockRes();
+        await webhookHandler(
+          {
+            headers: { "x-razorpay-signature": whSig, "x-razorpay-event-id": "evt_exp_recover_1" },
+            rawBody,
+            body: payload,
+          },
+          whRes
+        );
+
+        assert.equal(whRes.statusCode, 200);
+        assert.equal(whRes.body.credited, true);
+        assert.equal(orderDoc.status, "paid");
+        assert.equal(orderDoc.reopenedFromExpired, true);
+        assert.equal(webhookCredits.length, 1);
+        assert.equal(webhookCredits[0].idempotencyKey, orderDoc.razorpayOrderId);
+      } finally {
+        if (prevWebhookSecret === undefined) delete process.env.RAZORPAY_WEBHOOK_SECRET;
+        else process.env.RAZORPAY_WEBHOOK_SECRET = prevWebhookSecret;
+        if (prevKeySecret === undefined) delete process.env.RAZORPAY_KEY_SECRET;
+        else process.env.RAZORPAY_KEY_SECRET = prevKeySecret;
+      }
     });
   });
 });
