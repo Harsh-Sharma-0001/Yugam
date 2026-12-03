@@ -1,16 +1,59 @@
-# React + Vite
+# Yugam Frontend Client
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Single-page application for **Yugam** built with **React 19**, **Vite 8**, **Tailwind CSS v4**, **Redux Toolkit**, and **Node.js 24 LTS**.
 
-Currently, two official plugins are available:
+## Architecture & Directory Layout
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```text
+frontend/
+├── .env.example          # Required public Vite configuration variables
+├── package.json          # Scripts & dependencies (React 19, Vite 8, Vitest 5, ESLint 10)
+└── src/
+    ├── api/              # Feature API clients (Idempotency-Key reuse for Scorer & Roadmap)
+    ├── apis/             # Gateway HTTP helpers & Axios setup (withCredentials enabled)
+    ├── assets/           # Static media assets
+    ├── components/       # UI components, route guards & global ErrorBoundary recovery UI
+    ├── hooks/            # Custom React hooks (useWebRTC camera/mic cleanup & ICE setup)
+    ├── pages/            # Student, Trainer, Admin, Live Studio, Resume, Scorer & Billing views
+    ├── redux/            # Client store & slices (user, resume, interview, roadmap)
+    ├── tests/            # Vitest + @testing-library/react regression tests (5 tests)
+    └── utils/            # Client formatting & helper utilities
+```
 
-## React Compiler
+### Key Client Safeguards
+- **Cookie + CSRF Alignment**: Requests target `VITE_BACKEND_URL` with credentials included; gateway validates `Origin` against `FRONTEND_URL`.
+- **Stable Client Idempotency Keys**: Paid AI flows (`Scorer`, `Roadmap`) generate a `crypto.randomUUID()` `Idempotency-Key` per logical submission and reuse it across failed retries until inputs change.
+- **Bounded WebRTC Lifecycle (`useWebRTC.js`)**: Fetches ephemeral Coturn `TURN`/`STUN` credentials from `/api/interview/live/:liveId/ice-servers` (never storing `TURN_STATIC_SECRET` in `VITE_*` variables) and stops acquired media tracks on early unmount.
+- **ErrorBoundary Protection**: Captures runtime UI exceptions cleanly with recovery controls.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+---
 
-## Expanding the ESLint configuration
+## Requirements & Setup
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+- **Node.js `24 LTS`** (`>= 22.12.0` required by Vitest 5 and Vite 8)
+
+```bash
+cp frontend/.env.example frontend/.env
+npm install --prefix frontend
+```
+
+### Environment Variables (`frontend/.env`)
+| Variable | Description | Example |
+| :--- | :--- | :--- |
+| `VITE_BACKEND_URL` | API Gateway base URL | `http://localhost:8000` |
+| `VITE_FIREBASE_APIKEY` | Public Firebase Web API Key for client authentication | `your_firebase_web_api_key` |
+| `VITE_RAZORPAY_KEY_ID` | Public Razorpay Checkout Key ID | `your_razorpay_key_id` |
+
+> Never add backend secrets (`SMTP_PASS`, `TURN_STATIC_SECRET`, `INTERNAL_SERVICE_SECRET`, Razorpay key secrets) to `frontend/.env`.
+
+---
+
+## Scripts
+
+```bash
+npm run dev --prefix frontend      # Start Vite dev server (http://localhost:5173)
+npm run build --prefix frontend    # Compile production bundle into dist/
+npm run lint --prefix frontend     # Run ESLint across all frontend source files
+npm test --prefix frontend         # Execute Vitest unit & component regression tests
+npm run preview --prefix frontend  # Preview compiled dist/ bundle locally
+```

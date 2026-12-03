@@ -9,11 +9,11 @@ This runbook documents Yugam's production deployment topology, release verificat
 | Component | Port / Exposure | Responsibility & Scaling Notes |
 | --- | --- | --- |
 | **API Gateway** (`backend/gateway`) | `8000` (External HTTP / WebSocket upgrade) | Auth session check (`session:*`, `user:suspended:*`), security headers, atomic Redis rate limiting, request ID correlation (`X-Request-Id`), HTTP proxy to services, `/live-socket` WebSocket proxy, `/health/live` & `/health/ready` |
-| **Auth Service** (`backend/services/auth`) | `8001` (Internal Docker network) | Firebase ID token verification, institutional RBAC & suspension enforcement, ACID coin ledger (`CoinTransaction`) with MongoDB transactions, session revocation Pub/Sub (`auth:session-revoked`) |
+| **Auth Service** (`backend/services/auth`) | `8001` (Internal Docker network) | Firebase ID token verification, institutional RBAC & suspension enforcement, transaction-backed coin ledger (`CoinTransaction`) with MongoDB transactions, session revocation Pub/Sub (`auth:session-revoked`) |
 | **Resume Service** (`backend/services/resume`) | `8002` (Internal) | PDF magic-byte & size validation, structured AI resume analysis (Groq + timeout), fenced `CoinReservation` + `Idempotency-Key` support, stale reservation reconciler |
 | **Interview Service** (`backend/services/interview`) | `8003` (Internal + WebSocket behind Gateway) | AI & Live interviews, Socket.IO rooms with `@socket.io/redis-adapter` for horizontal multi-replica scaling, ephemeral HMAC TURN credentials (`/api/interview/live/:liveId/ice-servers`), Codebox execution proxy, CWE-1236 export sanitizer, authenticated Domain SMTP `EmailNotification` outbox worker |
 | **Roadmap Service** (`backend/services/roadmap`) | `8004` (Internal) | LangGraph roadmap synthesis, YouTube Data API enrichment, fenced `CoinReservation` + `Idempotency-Key` support, stale reservation reconciler |
-| **Billing Service** (`backend/services/billing`) | `8005` (Internal) | Razorpay order creation, HMAC signature + server-side `payments.fetch()` capture verification, signed webhooks (`/api/billing/webhook`), idempotent Auth coin crediting, pending order reconcilers |
+| **Billing Service** (`backend/services/billing`) | `8005` (Internal) | Razorpay order creation, constant-time HMAC signature + server-side `payments.fetch()` capture verification, raw-body signed webhooks (`/api/billing/webhook/razorpay`), idempotent Auth coin crediting, `< 24h` & `24h–7d` pending order reconcilers |
 | **Redis 7** (`redis:7-alpine`) | `6379` (Internal, `--requirepass`, AOF persistence) | Session store, rate limiter, Socket.IO Redis adapter pub/sub, workspace flush sequence & lock keys (`workspace:flush:*`), suspension & revocation propagation |
 | **MongoDB Atlas (Replica Set)** | Managed (`mongodb+srv://`) | Required for multi-document ACID transactions (`REQUIRE_MONGO_TRANSACTIONS=true`) across `CoinTransaction`, `Billing`, `ScheduledInterview` + `EmailNotification` transactional outbox |
 | **External Dependencies** | Outbound HTTPS / SMTPS / TURN | Groq API, Northwest Registered Agent Domain SMTP (`SMTP_HOST` / `465` or `587`), Razorpay API, YouTube Data API v3, remote Codebox Sandbox (`CODEBOX_URL`), Coturn (`TURN_URLS`) |
@@ -36,15 +36,25 @@ Run all checks from the repository root before promoting a build to production:
    npm test --prefix frontend
    npm run lint --prefix frontend
    npm run build --prefix frontend
-   docker compose -f backend/docker-compose.yml config -q
+   docker compose --env-file backend/.env -f backend/docker-compose.yml config -q
    ```
 
 3. **Build and start containers**:
    ```bash
-   docker compose -f backend/docker-compose.yml up -d --build
+   docker compose --env-file backend/.env -f backend/docker-compose.yml up -d --build
    ```
 
-4. **Verify liveness & readiness probes**:
+   *(Optional live Compose integration verifier — boots all 7 containers, checks Redis auth, `GET /health/ready`, and CSRF origin protection, then tears down cleanly)*:
+   ```bash
+   npm run verify:docker --prefix backend
+   ```
+
+4. **Verify SMTP configuration (opt-in without sending unsolicited email)**:
+   ```bash
+   npm run verify:smtp --prefix backend
+   ```
+
+5. **Verify liveness & readiness probes**:
    - **Liveness** (process responsive):
      ```bash
      curl -fsS https://<api-host>/health/live
@@ -66,8 +76,8 @@ Run all checks from the repository root before promoting a build to production:
 **Root Cause & Guardrails:**
 - Billing separates gateway order confirmation from Auth coin crediting (`created` -> `processing` -> `paid`) using `processingStartedAt` 30-second lock recovery and idempotent Auth crediting keyed by `razorpayOrderId`.
 - Automatic background reconcilers run two windows:
-  - Fast window (`reconcilePendingOrders`): polls orders created in the last 24 hours.
-  - Slow window (`reconcileOlderPendingOrders`): reconciles older unsettled orders (`> 24h` up to 30 days) for delayed UPI/netbanking settlements.
+  - Fast window (`reconcilePendingOrders`, runs every `60s`): polls orders created in the last 24 hours.
+  - Slow window (`reconcileOlderPendingOrders`, runs every `1h`): reconciles unsettled orders between `24h` and `7` days old, marking older unsettled orders `"expired"` (still reopenable on delayed signed `payment.captured` webhooks).
 
 **Recovery Steps:**
 1. Inspect gateway/billing logs for `[ReconciliationAlert]` or `creditCoinsIdempotently` failures (`AUTH_SERVICE_URL` or `INTERNAL_SERVICE_SECRET` errors).
