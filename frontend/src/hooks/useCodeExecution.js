@@ -40,20 +40,39 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
   const [isRunningCode, setIsRunningCode] = useState(false);
   const [codeOutput, setCodeOutput] = useState(null);
 
-  const codePollingRef = useRef(null);
+  const codePollingTimerRef = useRef(null);
+  const executionIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const lastRemoteCodeRef = useRef(null);
 
-  // Cleanup polling interval on unmount
+  // Cleanup active sequential polling on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (codePollingRef.current) {
-        clearInterval(codePollingRef.current);
+      isMountedRef.current = false;
+      executionIdRef.current += 1;
+      if (codePollingTimerRef.current) {
+        clearTimeout(codePollingTimerRef.current);
+        codePollingTimerRef.current = null;
       }
     };
+  }, []);
+
+  const applyRemoteCode = useCallback((remoteCode, remoteLang) => {
+    const normalized = remoteCode ?? "";
+    lastRemoteCodeRef.current = normalized;
+    setCode(normalized);
+    if (remoteLang) setLanguage(remoteLang);
   }, []);
 
   const handleCodeChange = useCallback(
     (newVal) => {
       const updated = newVal || "";
+      if (lastRemoteCodeRef.current !== null && updated === lastRemoteCodeRef.current) {
+        lastRemoteCodeRef.current = null;
+        return;
+      }
+      lastRemoteCodeRef.current = null;
       setCode(updated);
       if (onCodeBroadcast) {
         onCodeBroadcast(updated, language);
@@ -64,6 +83,7 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
 
   const handleLanguageChange = useCallback(
     (newLang) => {
+      lastRemoteCodeRef.current = null;
       setLanguage(newLang);
       const newCode = DEFAULT_CODE_BY_LANG[newLang] || "";
       setCode(newCode);
@@ -78,6 +98,15 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
   const handleRunCode = useCallback(
     async ({ socket, roomId } = {}) => {
       if (isRunningCode) return;
+
+      if (codePollingTimerRef.current) {
+        clearTimeout(codePollingTimerRef.current);
+        codePollingTimerRef.current = null;
+      }
+
+      const currentExecId = ++executionIdRef.current;
+      const activeRoomId = roomId;
+
       setIsRunningCode(true);
       setCodeTab("output");
       setCodeOutput({
@@ -92,6 +121,8 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
           stdin,
         });
 
+        if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+
         if (!res?.success || !res?.token) {
           const errMsg = res?.message || "Execution submission failed.";
           setCodeOutput({ error: errMsg, status: { description: "Submission Error" } });
@@ -102,10 +133,11 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
         const token = res.token;
         const startTime = Date.now();
 
-        codePollingRef.current = setInterval(async () => {
+        const pollOnce = async () => {
+          if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+
           if (Date.now() - startTime > 20000) {
-            clearInterval(codePollingRef.current);
-            codePollingRef.current = null;
+            codePollingTimerRef.current = null;
             setIsRunningCode(false);
             setCodeOutput({
               error: "Execution timed out (20s).",
@@ -116,9 +148,10 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
 
           try {
             const statusRes = await pollCodeStatus(token);
+            if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+
             if (!statusRes?.success) {
-              clearInterval(codePollingRef.current);
-              codePollingRef.current = null;
+              codePollingTimerRef.current = null;
               setIsRunningCode(false);
               setCodeOutput({
                 error: statusRes?.message || "Error polling status.",
@@ -129,8 +162,7 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
 
             const statusId = statusRes?.status?.id || 0;
             if (statusId >= 3) {
-              clearInterval(codePollingRef.current);
-              codePollingRef.current = null;
+              codePollingTimerRef.current = null;
               setIsRunningCode(false);
 
               const result = {
@@ -144,9 +176,9 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
               setCodeOutput(result);
 
               // Broadcast output to room peer
-              if (socket && roomId) {
+              if (socket && activeRoomId) {
                 socket.emit("workspace:code-output", {
-                  liveId: roomId,
+                  liveId: activeRoomId,
                   output:
                     result.stdout ||
                     result.stderr ||
@@ -155,15 +187,21 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
                   status: result.status,
                 });
               }
+              return;
             }
+
+            codePollingTimerRef.current = setTimeout(pollOnce, 1000);
           } catch (pollErr) {
-            clearInterval(codePollingRef.current);
-            codePollingRef.current = null;
+            if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+            codePollingTimerRef.current = null;
             setIsRunningCode(false);
             setCodeOutput({ error: pollErr.message, status: { description: "Polling Failed" } });
           }
-        }, 1000);
+        };
+
+        codePollingTimerRef.current = setTimeout(pollOnce, 1000);
       } catch (e) {
+        if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
         setIsRunningCode(false);
         setCodeOutput({ error: e.message, status: { description: "Execution Failed" } });
       }
@@ -176,6 +214,7 @@ export function useCodeExecution({ initialCode, initialLanguage, onCodeBroadcast
     setLanguage,
     code,
     setCode,
+    applyRemoteCode,
     stdin,
     setStdin,
     codeTab,

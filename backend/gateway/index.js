@@ -21,6 +21,7 @@ const logger = createLogger("gateway");
 export const GATEWAY_CSP_POLICY =
     "default-src 'self'; " +
     "script-src 'self' https://checkout.razorpay.com https://apis.google.com; " +
+    "worker-src 'self'; " +
     "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com; " +
     "connect-src 'self' https://api.razorpay.com https://*.googleapis.com https://*.firebaseio.com https://apis.google.com ws: wss: http: https:; " +
     "img-src 'self' data: blob: https:; " +

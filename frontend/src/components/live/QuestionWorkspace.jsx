@@ -15,7 +15,7 @@ import {
   FiCopy,
   FiCheck,
 } from "react-icons/fi";
-import Editor from "@monaco-editor/react";
+import SharedMonacoEditor from "../interview/SharedMonacoEditor";
 
 const STARTER_PROMPTS = [
   {
@@ -101,6 +101,7 @@ export default function QuestionWorkspace({
   isSubmittingEvaluation,
 }) {
   const [copiedAnswer, setCopiedAnswer] = useState(false);
+  const [editorStatus, setEditorStatus] = useState("loading");
   const [isTrainerDictating, setIsTrainerDictating] = useState(false);
   const trainerSpeechRecognitionRef = useRef(null);
 
@@ -228,7 +229,7 @@ export default function QuestionWorkspace({
               <div className="flex items-center gap-1.5 overflow-x-auto">
                 {questions.map((q, idx) => (
                   <button
-                    key={q._id || idx}
+                    key={q._id || `question-${idx}`}
                     onClick={() => switchQuestion(idx)}
                     className={`px-2.5 py-1 rounded-lg text-xs font-bold transition border cursor-pointer ${
                       activeQuestionIndex === idx
@@ -558,7 +559,7 @@ export default function QuestionWorkspace({
 
                   <button
                     onClick={handleRunCode}
-                    disabled={isRunningCode}
+                    disabled={isRunningCode || editorStatus === "loading"}
                     className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-black transition flex items-center gap-1.5 shadow-sm cursor-pointer"
                   >
                     {isRunningCode ? (
@@ -573,12 +574,13 @@ export default function QuestionWorkspace({
 
               {/* Monaco Editor Canvas */}
               <div className="flex-1 relative border-x border-white/10 overflow-hidden bg-[#1e1e1e]">
-                <Editor
+                <SharedMonacoEditor
                   height="100%"
                   language={language}
                   theme="vs-dark"
                   value={code}
                   onChange={handleCodeChange}
+                  onStatusChange={setEditorStatus}
                   options={{
                     minimap: { enabled: false },
                     fontSize: 13,

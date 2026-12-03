@@ -142,8 +142,7 @@ function LiveInterviewRoom({ user }) {
     handleCodeChange,
     handleLanguageChange,
     handleRunCode,
-    setCode,
-    setLanguage,
+    applyRemoteCode,
   } = useCodeExecution({
     onCodeBroadcast: (newCode, newLang) => {
       if (liveSocketRef.current && room?._id) {
@@ -203,8 +202,7 @@ function LiveInterviewRoom({ user }) {
       });
     },
     onCodeUpdated: ({ code: remoteCode, language: remoteLang }) => {
-      setCode(remoteCode);
-      if (remoteLang) setLanguage(remoteLang);
+      applyRemoteCode(remoteCode, remoteLang);
     },
     onCodeOutput: ({ output, status }) => {
       setCodeOutput({
@@ -286,10 +284,7 @@ function LiveInterviewRoom({ user }) {
         }
 
         if (res.room.sharedCode?.content) {
-          setCode(res.room.sharedCode.content);
-          if (res.room.sharedCode.language) {
-            setLanguage(res.room.sharedCode.language);
-          }
+          applyRemoteCode(res.room.sharedCode.content, res.room.sharedCode.language);
         }
 
         if (res.room.trainerPrivateNotes) {
@@ -309,7 +304,7 @@ function LiveInterviewRoom({ user }) {
     return () => {
       isMounted = false;
     };
-  }, [scheduleId, setCode, setLanguage]);
+  }, [scheduleId, applyRemoteCode]);
 
   // Speech-to-Text Dictation
   const toggleDictation = () => {

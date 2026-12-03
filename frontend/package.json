@@ -19,6 +19,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "axios": "^1.18.1",
     "firebase": "^12.16.0",
+    "monaco-editor": "0.58.0",
     "motion": "^12.42.2",
     "react": "^19.2.7",
     "react-circular-progressbar": "^2.2.0",

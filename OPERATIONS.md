@@ -154,3 +154,16 @@ Run all checks from the repository root before promoting a build to production:
    - Place API Gateway in maintenance mode (or scale write services down) before snapshot restore.
    - Restore all 5 databases (`yugam_auth`, `yugam_resume`, `yugam_interview`, `yugam_roadmap`, `yugam_billing`) to the same consistent UTC timestamp to keep `Billing`, `CoinTransaction`, and `CoinReservation` cross-service references aligned.
    - Run `npm run verify:prod --prefix backend` if URIs changed, restart services, and run the billing & reservation reconciliation checks described in **3.1** and **3.3**.
+
+---
+
+### 3.6 Monaco Editor & CodeBox Execution Troubleshooting
+**Architecture:**
+- Frontend Monaco Editor (`monaco-editor@0.58.0`, configured via `frontend/src/utils/monacoSetup.js` and `SharedMonacoEditor.jsx`) is **bundled locally** through npm and Vite with module web workers (`editor.worker.js?worker`, `ts.worker.js?worker`) — there is **no runtime CDN dependency** (`cdn.jsdelivr.net` is not used).
+- Both `frontend/index.html` and `backend/gateway/index.js` (`GATEWAY_CSP_POLICY`) enforce `worker-src 'self'` alongside `script-src 'self' https://checkout.razorpay.com https://apis.google.com`.
+- Code execution remains proxied through the API Gateway (`:8000`) -> Interview Service (`:8003`) -> authenticated external CodeBox runner (`CODEBOX_URL`, `X-Auth-Token`).
+
+**Troubleshooting:**
+1. **Editor shows fallback or fails to initialize:** Confirm Vite assets and worker chunks (`editor.worker-*.js`, `ts.worker-*.js`) load from `'self'` with HTTP `200` and no CSP `worker-src` errors; users can still edit and run code using the built-in accessible fallback editor and **Retry** control.
+2. **CodeBox execution returns `503` or times out:** Verify `codebox-api-1` and `codebox-worker-1` are running, and confirm `CODEBOX_URL` inside `yugam-interview` resolves to the reachable runner (e.g. `http://host.docker.internal:3000` on local Docker Desktop, never `localhost` inside the container) with a matching `CODEBOX_AUTH_TOKEN`.
+3. **Regression suite coverage:** `npm test --prefix frontend` (`12` tests across `2` suites) and `npm test --prefix backend` (`198` tests across `67` suites).

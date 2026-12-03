@@ -11,7 +11,7 @@ import {
   FiCpu,
   FiEdit3,
 } from 'react-icons/fi'
-import Editor from '@monaco-editor/react'
+import SharedMonacoEditor from './SharedMonacoEditor'
 import { executeCode, pollCodeStatus } from '../../apis/interview.api'
 
 const LANG_OPTIONS = ["javascript", "python", "java", "cpp"];
@@ -62,13 +62,20 @@ function CodeEditor({ onClose, onSubmitCode }) {
   const [activeTab, setActiveTab] = useState("output"); // "output" | "stdin"
   const [isRunning, setIsRunning] = useState(false);
   const [output, setOutput] = useState(null);
+  const [editorStatus, setEditorStatus] = useState("loading");
 
-  const pollingRef = useRef(null);
+  const pollingTimerRef = useRef(null);
+  const executionIdRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (pollingRef.current) {
-        clearInterval(pollingRef.current);
+      isMountedRef.current = false;
+      executionIdRef.current += 1;
+      if (pollingTimerRef.current) {
+        clearTimeout(pollingTimerRef.current);
+        pollingTimerRef.current = null;
       }
     };
   }, []);
@@ -80,13 +87,14 @@ function CodeEditor({ onClose, onSubmitCode }) {
   };
 
   const handleRunCode = async () => {
-    if (isRunning) return;
+    if (isRunning || editorStatus === "loading") return;
 
-    if (pollingRef.current) {
-      clearInterval(pollingRef.current);
-      pollingRef.current = null;
+    if (pollingTimerRef.current) {
+      clearTimeout(pollingTimerRef.current);
+      pollingTimerRef.current = null;
     }
 
+    const currentExecId = ++executionIdRef.current;
     setIsRunning(true);
     setActiveTab("output");
     setOutput({
@@ -105,6 +113,8 @@ function CodeEditor({ onClose, onSubmitCode }) {
         stdin,
       });
 
+      if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+
       if (!res?.success || !res?.token) {
         setOutput({
           error: res?.message || "Failed to submit code for execution.",
@@ -117,13 +127,11 @@ function CodeEditor({ onClose, onSubmitCode }) {
       const token = res.token;
       const startTime = Date.now();
 
-      pollingRef.current = setInterval(async () => {
-        // Safety timeout of 20 seconds
+      const pollOnce = async () => {
+        if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+
         if (Date.now() - startTime > 20000) {
-          if (pollingRef.current) {
-            clearInterval(pollingRef.current);
-            pollingRef.current = null;
-          }
+          pollingTimerRef.current = null;
           setIsRunning(false);
           setOutput({
             error: "Execution timed out waiting for sandbox worker (20s).",
@@ -134,12 +142,10 @@ function CodeEditor({ onClose, onSubmitCode }) {
 
         try {
           const statusRes = await pollCodeStatus(token);
+          if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
 
           if (!statusRes?.success) {
-            if (pollingRef.current) {
-              clearInterval(pollingRef.current);
-              pollingRef.current = null;
-            }
+            pollingTimerRef.current = null;
             setIsRunning(false);
             setOutput({
               error: statusRes?.message || "Error retrieving execution status.",
@@ -148,39 +154,34 @@ function CodeEditor({ onClose, onSubmitCode }) {
             return;
           }
 
-          // Runner status codes:
-          // 1: In Queue, 2: Processing
-          // 3: Accepted
-          // > 3: Compilation/Runtime/Time Limit Error
           const statusId = statusRes?.status?.id || 0;
-
           if (statusId >= 3) {
-            if (pollingRef.current) {
-              clearInterval(pollingRef.current);
-              pollingRef.current = null;
-            }
+            pollingTimerRef.current = null;
             setIsRunning(false);
             setOutput(statusRes);
-          } else {
-            // Still in queue or processing
-            setOutput((prev) => ({
-              ...prev,
-              status: statusRes.status || { id: statusId, description: "Running..." },
-            }));
+            return;
           }
+
+          setOutput((prev) => ({
+            ...prev,
+            status: statusRes.status || { id: statusId, description: "Running..." },
+          }));
+
+          pollingTimerRef.current = setTimeout(pollOnce, 400);
         } catch (pollErr) {
-          if (pollingRef.current) {
-            clearInterval(pollingRef.current);
-            pollingRef.current = null;
-          }
+          if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
+          pollingTimerRef.current = null;
           setIsRunning(false);
           setOutput({
             error: pollErr?.message || "Polling network error.",
             status: { id: 13, description: "Network Error" },
           });
         }
-      }, 400);
+      };
+
+      pollingTimerRef.current = setTimeout(pollOnce, 400);
     } catch (err) {
+      if (!isMountedRef.current || executionIdRef.current !== currentExecId) return;
       setIsRunning(false);
       setOutput({
         error: err?.message || "Failed to trigger code execution.",
@@ -253,6 +254,7 @@ function CodeEditor({ onClose, onSubmitCode }) {
   return (
     <AnimatePresence>
       <motion.div
+        key="code-editor-backdrop"
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
@@ -261,6 +263,7 @@ function CodeEditor({ onClose, onSubmitCode }) {
       />
 
       <motion.div
+        key="code-editor-modal"
         initial={{ opacity: 0, scale: 0.96, y: 20 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.96, y: 20 }}
@@ -310,11 +313,12 @@ function CodeEditor({ onClose, onSubmitCode }) {
 
         {/* Monaco Editor Canvas */}
         <div className="relative flex-1 min-h-[180px] bg-[#0E1016]">
-          <Editor
+          <SharedMonacoEditor
             height="100%"
             language={lang}
             value={code}
             onChange={(v) => setCode(v || "")}
+            onStatusChange={setEditorStatus}
             theme="vs-dark"
             options={{
               fontSize: 13,
@@ -477,7 +481,7 @@ function CodeEditor({ onClose, onSubmitCode }) {
             <button
               type="button"
               onClick={handleRunCode}
-              disabled={isRunning || !code.trim()}
+              disabled={isRunning || !code.trim() || editorStatus === "loading"}
               className="flex items-center gap-2 text-xs px-4 py-2 rounded-lg bg-emerald-500 text-black font-semibold hover:bg-emerald-400 transition-all disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed shadow-[0_0_15px_rgba(16,185,129,0.2)]"
             >
               {isRunning ? (
