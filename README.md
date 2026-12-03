@@ -37,15 +37,98 @@ University placement cells require reliable coordination between academic govern
 
 ## Product Showcase
 
-Screenshots can be placed under `docs/screenshots/` to populate this visual gallery (capture the running portal at `http://localhost:5173` and save PNGs using the paths below):
+### 1. Landing Page
 
-| Student Dashboard & Career Studios | Yugam Live Video Interview Studio |
-| :---: | :---: |
-| `docs/screenshots/student-dashboard.png` | `docs/screenshots/live-studio.png` |
-| **Placement Admin Performance Directory** | **ATS Resume Scorer & AI Roadmaps** |
-| `docs/screenshots/admin-directory.png` | `docs/screenshots/resume-roadmap.png` |
+<div align="center">
+  <a href="./docs/screenshots/01-landing-page.png">
+    <img src="./docs/screenshots/01-landing-page.png" alt="Yugam Landing Page — Institutional Placement and Multi-Agent Interview Platform" width="100%" />
+  </a>
+  <p><sub><b>Landing Page</b> — Yugam's multi-agent institutional placement and interview readiness portal linking students, faculty trainers, and placement admins.</sub></p>
+</div>
 
-> **Adding Screenshots**: Capture `1440×900` screenshots into `docs/screenshots/` using the filenames above and replace the code paths with standard Markdown image links (`![Alt Text](./docs/screenshots/live-studio.png)`).
+### 2. Student Experience & AI Interviews
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/03-student-dashboard.png">
+        <img src="./docs/screenshots/03-student-dashboard.png" alt="Student Dashboard with interview KPIs, skill benchmark radar charts, recent mock interviews, and coin balance" width="100%" />
+      </a>
+      <p><sub><b>Student Dashboard</b> — Tracks completed interviews, questions solved, average score, technical/HR skill radar analytics, recent transcripts, and coin balance.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/05-ai-interview-session.png">
+        <img src="./docs/screenshots/05-ai-interview-session.png" alt="AI Mock Interview Active Session with AI interviewer avatar, countdown timer, question prompt, mic controls, and response workspace" width="100%" />
+      </a>
+      <p><sub><b>AI Mock Interview Active Session</b> — Multi-turn 6-question LangGraph session with countdown timer, mic/code toggles, and bounded answer submission.</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 3. Real-Time Live Interview Studio
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/13-live-interview-trainer.png">
+        <img src="./docs/screenshots/13-live-interview-trainer.png" alt="Live Interview Studio Trainer View showing WebRTC peer feed, live question push controls, starter prompts, and synchronized response canvas" width="100%" />
+      </a>
+      <p><sub><b>Live Interview Studio — Trainer View</b> — Faculty cockpit with WebRTC video, Socket.IO peer presence, live question push, voice dictation, starter prompts, and synchronized answer/code/rubric tabs.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/14-live-interview-candidate.png">
+        <img src="./docs/screenshots/14-live-interview-candidate.png" alt="Live Interview Studio Candidate View showing WebRTC feed, live room status, pushed questions, speech-to-text dictation, and Monaco code tab" width="100%" />
+      </a>
+      <p><sub><b>Live Interview Studio — Candidate View</b> — Real-time student workspace with P2P WebRTC video, pushed difficulty-tagged prompts, speech-to-text dictation, and shared Monaco Editor.</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 4. AI-Powered Career Studios & Placement Analytics
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/07-resume-builder.png">
+        <img src="./docs/screenshots/07-resume-builder.png" alt="Resume Builder Studio featuring 6-step form stepper, completeness meter, and live A4 ATS resume preview" width="100%" />
+      </a>
+      <p><sub><b>Resume Builder Studio</b> — 6-step interactive builder with completeness meter, accent selector, live A4 ATS preview, and PDF export.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/08-ats-resume-scorer.png">
+        <img src="./docs/screenshots/08-ats-resume-scorer.png" alt="ATS Resume Scorer Studio displaying target role benchmark score, skill coverage percentages, and missing vs. matched skills" width="100%" />
+      </a>
+      <p><sub><b>ATS Resume Scorer Studio</b> — Validates uploaded PDFs, computes role-calibrated ATS scores, and breaks down required vs. preferred skill coverage.</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/09-ai-career-roadmap.png">
+        <img src="./docs/screenshots/09-ai-career-roadmap.png" alt="AI Career Roadmap Studio with target role input, LPA compensation tier selector, resume linking toggle, and pathway cards" width="100%" />
+      </a>
+      <p><sub><b>AI Career Roadmap Studio</b> — Synthesizes LPA-calibrated engineering curriculums with resume context linking, saved roadmaps, and curated resources.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/screenshots/17-student-performance-directory.png">
+        <img src="./docs/screenshots/17-student-performance-directory.png" alt="Student Performance and Placement Directory showing cohort filtering, 7-metric sorting, 3-tier academics, domain scores, and Excel/CSV exports" width="100%" />
+      </a>
+      <p><sub><b>Student Performance &amp; Placement Directory</b> — Multi-metric sorting, Top-N slicing, 3-tier academics, DSA/Technical/Communication breakdown, and CWE-1236 protected exports.</sub></p>
+    </td>
+  </tr>
+</table>
+
+### 5. Professional Email Notifications
+
+<div align="center">
+  <a href="./docs/screenshots/20-email-notification.png">
+    <img src="./docs/screenshots/20-email-notification.png" alt="Branded Yugam interview scheduling email notification with Obsidian header, status pill, IST timing, preparation guidance, and dashboard CTA" width="760" />
+  </a>
+  <p><sub><b>Professional Email Notification</b> — Branded transactional interview alert rendered by <code>interviewNotification.template.js</code> and dispatched via authenticated Nodemailer SMTP over TLS.</sub></p>
+</div>
+
+<p align="center">
+  <b><a href="./docs/SHOWCASE.md">Explore the Complete Product Showcase — All 20 Screenshots</a></b>
+</p>
 
 ---
 
@@ -180,7 +263,9 @@ Yugam/
 ├── .github/workflows/ci.yml      # Enforced test/lint/build/Compose gates & advisory audit jobs
 ├── .nvmrc                        # Pinned Node.js 24 LTS runtime
 ├── docs/
-│   └── API.md                    # Complete endpoint, auth, idempotency & status code reference
+│   ├── API.md                    # Complete endpoint, auth, idempotency & status code reference
+│   ├── SHOWCASE.md               # Complete 20-screenshot visual walkthrough across all portals
+│   └── screenshots/              # Verified application UI screenshots (01–20 PNGs)
 ├── backend/
 │   ├── docker-compose.yml        # 7-container production topology (gateway, 5 services, redis)
 │   ├── .dockerignore             # Excludes .env*, serviceAccountKey*.json, keys, logs, uploads
